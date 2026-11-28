@@ -143,18 +143,17 @@ pub(crate) async fn deliver_reminder_to_room(
     html: &str,
     transaction_id: Option<OwnedTransactionId>,
 ) -> matrix_sdk::Result<OwnedEventId> {
-    let mut content = RoomMessageEventContent::text_html(plain.to_owned(), html.to_owned());
-    let mut mentions = Mentions::new();
-    mentions.room = true;
-    content = content.add_mentions(mentions);
     // A fixed transaction ID (the persisted reminder's) makes a retry after a
     // restart return the posted event instead of a second reminder, and its
     // seed reaction likewise.
     let transaction_id = transaction_id.unwrap_or_else(TransactionId::new);
-    let event_id = send_with_retry_txn(room, content, &transaction_id).await?;
+    let message = reminder_message(plain, html);
+    let event_id = send::post(room, &message, &SendKey::stored(transaction_id.clone())).await?;
 
-    let seed_id = format!("{transaction_id}-seed");
-    reaction::add_buttons(room, &event_id, &["✅"], Some(&seed_id)).await;
+    let seed = SendKey::stored(format!("{transaction_id}-seed"));
+    if let Err(e) = reaction::react(room, &event_id, "✅", &seed).await {
+        warn!(room_id = %room.room_id(), %event_id, "Could not add the ✅ button: {e}");
+    }
     Ok(event_id)
 }
 

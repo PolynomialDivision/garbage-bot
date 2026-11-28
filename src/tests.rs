@@ -1338,3 +1338,51 @@ fn scheduler_rounds_are_reported_for_the_status_file() {
         Some("reminder for 2026-07-20 expired unsent")
     );
 }
+
+// ── What the bot sends ───────────────────────────────────────────────────────
+
+fn json_of(message: Message) -> serde_json::Value {
+    message.to_json(None)
+}
+
+#[test]
+fn what_a_reminder_its_edit_and_the_follow_up_send() {
+    use serde_json::json;
+    let html_body = |plain: &str, html: &str| {
+        json!({"msgtype": "m.text", "body": plain, "format": "org.matrix.custom.html",
+               "formatted_body": html})
+    };
+    let mut reminder = html_body("🗑️ Bio", "🗑️ <b>Bio</b>");
+    reminder["m.mentions"] = json!({"room": true});
+    assert_eq!(
+        json_of(reminder_message("🗑️ Bio", "🗑️ <b>Bio</b>")),
+        reminder
+    );
+
+    let event = OwnedEventId::try_from("$reminder:example.org").unwrap();
+    let mut edit = html_body("* ✅ Bio", "* ✅ <b>Bio</b>");
+    edit["m.mentions"] = json!({});
+    edit["m.new_content"] = html_body("✅ Bio", "✅ <b>Bio</b>");
+    edit["m.new_content"]["m.mentions"] = json!({"room": true});
+    edit["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$reminder:example.org"});
+    assert_eq!(
+        json_of(reminder_edit("✅ Bio", "✅ <b>Bio</b>", &event)),
+        edit
+    );
+
+    let mut followup = html_body("⏰ still", "⏰ <i>still</i>");
+    followup["m.mentions"] = json!({"room": true});
+    followup["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$reminder:example.org"}});
+    assert_eq!(
+        json_of(followup_message("⏰ still", "⏰ <i>still</i>", &event)),
+        followup
+    );
+
+    // the answer to a command now says it notifies nobody
+    let mut reply = html_body("Next: Bio", "Next: <b>Bio</b>");
+    reply["m.mentions"] = json!({});
+    assert_eq!(
+        json_of(reply_message("Next: Bio".into(), "Next: <b>Bio</b>".into())),
+        reply
+    );
+}

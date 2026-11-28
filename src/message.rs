@@ -112,3 +112,30 @@ pub(crate) const DONE_REACTIONS: &[&str] = &["✅", "✔", "☑"];
 pub(crate) fn is_done_reaction(key: &str) -> bool {
     reaction::is_one_of(key, DONE_REACTIONS)
 }
+
+/// A reminder: it mentions `@room`.
+pub(crate) fn reminder_message(plain: &str, html: &str) -> Message {
+    Message::html(plain, html).mention_room()
+}
+
+/// The edit of a reminder or a follow-up (`event_id`) to `plain`/`html`. The original already
+/// mentioned `@room`: the edit does not notify everyone again.
+pub(crate) fn reminder_edit(plain: &str, html: &str, event_id: &EventId) -> Message {
+    let notify = Notify::OnlyNew {
+        before: Default::default(),
+        room: true,
+    };
+    Message::html(plain, html)
+        .mention_room()
+        .edit(event_id, notify)
+}
+
+/// The follow-up when nobody confirmed: a reply to the reminder `event_id`, mentioning `@room`.
+pub(crate) fn followup_message(plain: &str, html: &str, event_id: &EventId) -> Message {
+    Message::html(plain, html).mention_room().reply_to(event_id)
+}
+
+/// The answer to a `!garbage` command.
+pub(crate) fn reply_message(plain: String, html: String) -> Message {
+    Message::html(plain, html)
+}

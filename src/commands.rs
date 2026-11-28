@@ -311,7 +311,7 @@ pub(crate) async fn handle_garbage_command(
         }
     };
 
-    if let Err(e) = send_with_retry(&room, RoomMessageEventContent::text_html(plain, html)).await {
+    if let Err(e) = send::post(&room, &reply_message(plain, html), &SendKey::fresh()).await {
         error!("Failed to send !garbage reply: {e}");
     }
 }

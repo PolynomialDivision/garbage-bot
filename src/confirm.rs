@@ -156,15 +156,8 @@ pub(crate) async fn edit_reminder_messages(state: &BotState) {
         else {
             continue;
         };
-        let content = RoomMessageEventContent::text_html(plain.clone(), html.clone())
-            .add_mentions(Mentions::with_room_mention())
-            // The original already mentioned @room: passing its mentions
-            // keeps the edit from notifying everyone again.
-            .make_replacement(ReplacementMetadata::new(
-                event_id,
-                Some(Mentions::with_room_mention()),
-            ));
-        if let Err(e) = send_with_retry(&room, content).await {
+        let edit = reminder_edit(&plain, &html, &event_id);
+        if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
             error!("Failed to update reminder in {}: {e}", room.room_id());
         }
     }
@@ -182,13 +175,8 @@ pub(crate) async fn edit_reminder_messages(state: &BotState) {
         else {
             continue;
         };
-        let content = RoomMessageEventContent::text_html(plain.clone(), html.clone())
-            .add_mentions(Mentions::with_room_mention())
-            .make_replacement(ReplacementMetadata::new(
-                event_id,
-                Some(Mentions::with_room_mention()),
-            ));
-        if let Err(e) = send_with_retry(&room, content).await {
+        let edit = reminder_edit(&plain, &html, &event_id);
+        if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
             error!("Failed to update follow-up in {}: {e}", room.room_id());
         }
     }
@@ -277,12 +265,13 @@ pub(crate) async fn maybe_send_followup(state: &BotState) {
         else {
             continue;
         };
-        let mut content = RoomMessageEventContent::text_html(plain.clone(), html.clone())
-            .add_mentions(Mentions::with_room_mention());
-        content.relates_to = Some(Relation::Reply(Reply::with_event_id(event_id)));
-        let transaction_id: OwnedTransactionId =
-            format!("garbage-followup-{}-{}", posted.date, room.room_id()).into();
-        match send_with_retry_txn(&room, content, &transaction_id).await {
+        let message = followup_message(&plain, &html, &event_id);
+        let key = SendKey::stored(format!(
+            "garbage-followup-{}-{}",
+            posted.date,
+            room.room_id()
+        ));
+        match send::post(&room, &message, &key).await {
             Ok(followup_id) => {
                 info!("Follow-up sent to {} for {}", room.room_id(), posted.date);
                 let mut persisted = state.persisted.lock().await;
