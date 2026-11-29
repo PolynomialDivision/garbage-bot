@@ -4,7 +4,8 @@ use super::*;
 use mxbot_common::{
     matrix_sdk::ruma::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation,
-        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId, UserId,
+        events::AnySyncTimelineEvent, owned_event_id, serde::Raw, MilliSecondsSinceUnixEpoch,
+        RoomId, UserId,
     },
     testing::{deliver, events, security, Homeserver},
 };
@@ -14,6 +15,8 @@ const ELSEWHERE: &str = "!elsewhere:example.org";
 const ADMIN_DM: &str = "!admin-dm:example.org";
 const ADMIN: &str = "@admin:example.org";
 const ALICE: &str = "@alice:example.org";
+const BOB: &str = "@bob:example.org";
+const CAROL: &str = "@carol:example.org";
 
 struct Garbage {
     server: Homeserver,
@@ -35,6 +38,11 @@ fn room(id: &str) -> &RoomId {
 /// The bot in the house room, another room and an admin's direct chat, with a reminder for
 /// tomorrow posted in the house room as `$reminder`, receiving as `main` does.
 async fn garbage_bot() -> Garbage {
+    garbage_bot_with(|inbound| inbound).await
+}
+
+/// [`garbage_bot`], its pipeline started through `first` (a clock for its ledger's first start).
+async fn garbage_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) -> Garbage {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("garbage-inbound-{}", TransactionId::new()));
     let bot = server
@@ -97,7 +105,7 @@ async fn garbage_bot() -> Garbage {
         bsr_health: Arc::new(Mutex::new(SourceHealth::default())),
         br_health: Arc::new(Mutex::new(SourceHealth::default())),
     };
-    let inbound = inbound(&state).start().await.unwrap();
+    let inbound = first(inbound(&state)).start().await.unwrap();
     Garbage {
         server,
         state,
@@ -137,6 +145,17 @@ impl Garbage {
             .collect();
         sent.sort();
         sent
+    }
+
+    /// Who confirmed the reminder, in order.
+    async fn confirmed(&self) -> Vec<String> {
+        let persisted = self.state.persisted.lock().await;
+        let posted = persisted.posted.as_ref().unwrap();
+        posted
+            .confirmations
+            .iter()
+            .map(|c| c.user_id.clone())
+            .collect()
     }
 
     async fn confirmations(&self) -> usize {
@@ -320,4 +339,85 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
     garbage.deliver(HOUSE, vec![asked()]).await;
     garbage.deliver(HOUSE, vec![asked()]).await;
     assert_eq!(garbage.sent().await, [line(HOUSE, VERSION, "-")]);
+}
+
+/// A ✅ on the reminder `minutes_ago`, as `/relations` returns it.
+fn tick(
+    sender: &str,
+    id: &str,
+    minutes_ago: u64,
+) -> Raw<mxbot_common::matrix_sdk::ruma::events::AnyTimelineEvent> {
+    let now = u64::from(MilliSecondsSinceUnixEpoch::now().0);
+    events(room(HOUSE), &UserId::parse(sender).unwrap())
+        .server_ts(now - minutes_ago * 60_000)
+        .reaction(event_id!("$reminder"), "✅")
+        .event_id(OwnedEventId::try_from(id).unwrap())
+        .into_raw_timeline()
+}
+
+#[tokio::test]
+async fn ticks_given_while_the_bot_was_away_or_in_a_gap_are_counted_once() {
+    use mxbot_common::matrix_sdk::test_utils::mocks::RoomRelationsResponseTemplate;
+    // the update two hours ago (the ledger's first start), then the bot was down an hour
+    let garbage = garbage_bot_with(|inbound| {
+        inbound.clock(|| std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+    })
+    .await;
+    garbage.inbound.settled().await;
+    garbage.inbound.abort();
+    let relations = |ticks: Vec<_>| {
+        garbage
+            .server
+            .server()
+            .mock_room_relations()
+            // the bot logs in with the test homeserver's token, not the SDK mock's default
+            .expect_any_access_token()
+            .match_target_event(owned_event_id!("$reminder"))
+            .ok(RoomRelationsResponseTemplate::default().events(ticks))
+            .mock_once()
+    };
+    relations(vec![tick(ALICE, "$alice", 60), tick(BOB, "$bob", 180)])
+        .mount()
+        .await;
+    let inbound = inbound(&garbage.state).start().await.unwrap();
+    inbound.settled().await;
+    // Alice's while it was down counts; Bob's from before the update is the old image's
+    assert_eq!(garbage.confirmed().await, [ALICE]);
+    // a gap: Carol's tick in it counts, Alice's is not counted again
+    relations(vec![
+        tick(CAROL, "$carol", 1),
+        tick(ALICE, "$alice", 60),
+        tick(BOB, "$bob", 180),
+    ])
+    .mount()
+    .await;
+    mxbot_common::testing::deliver_after_gap(
+        garbage.server.server(),
+        &garbage.state.bot.client,
+        &inbound,
+        room(HOUSE),
+        "before-the-gap",
+        vec![],
+    )
+    .await;
+    assert_eq!(garbage.confirmed().await, [ALICE, CAROL]);
+    // the same tick once more, live: still once
+    deliver(
+        garbage.server.server(),
+        &garbage.state.bot.client,
+        &inbound,
+        room(HOUSE),
+        vec![events(room(HOUSE), &UserId::parse(CAROL).unwrap())
+            .reaction(event_id!("$reminder"), "✅")
+            .event_id(event_id!("$carol"))
+            .into_raw_sync()],
+    )
+    .await;
+    assert_eq!(garbage.confirmed().await, [ALICE, CAROL]);
+    let persisted = garbage.state.persisted.lock().await;
+    let posted = persisted.posted.as_ref().unwrap();
+    assert!(posted
+        .confirmations
+        .iter()
+        .all(|c| c.reaction_ids.len() == 1));
 }

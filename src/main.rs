@@ -37,7 +37,10 @@ use mxbot_common::{
     format::{html_escape as escape_html, Message, Notify},
     matrix_sdk::{
         self,
-        ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId},
+        ruma::{
+            EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId,
+            TransactionId,
+        },
         Room,
     },
     reaction, reply,
@@ -240,12 +243,19 @@ async fn main() -> Result<()> {
 }
 
 /// What the bot receives: `!garbage` commands in any room it is in (the admin console runs in
-/// the pipeline), ✅ on the reminder and their retraction.
+/// the pipeline), ✅ on the reminder and their retraction. Ticks the sync left out (the bot was
+/// away, a gap) are read back from the server at the start and after a gap: on the current
+/// reminder only, the one message whose ✅ still counts.
 fn inbound(state: &BotState) -> InboundBuilder {
     let (commands, reactions, redactions) = (state.clone(), state.clone(), state.clone());
+    let tracked = state.clone();
     state
         .bot
         .inbound()
+        .recover_reactions(move |room: OwnedRoomId| {
+            let state = tracked.clone();
+            async move { current_reminder(&state, &room).await }
+        })
         .commands(COMMANDS)
         .on_command(move |event: Event, command: Command| {
             let state = commands.clone();
@@ -262,4 +272,17 @@ fn inbound(state: &BotState) -> InboundBuilder {
         .on_redaction(move |event: Event, redaction: Redaction| {
             handle_redaction(redactions.clone(), event, redaction)
         })
+}
+
+/// The current reminder's event in `room`, if it was posted there: what `handle_reaction` counts
+/// a ✅ on.
+async fn current_reminder(state: &BotState, room: &RoomId) -> Vec<OwnedEventId> {
+    let persisted = state.persisted.lock().await;
+    persisted
+        .posted
+        .as_ref()
+        .and_then(|posted| posted.event_ids.get(room.as_str()))
+        .and_then(|id| OwnedEventId::try_from(id.as_str()).ok())
+        .into_iter()
+        .collect()
 }
