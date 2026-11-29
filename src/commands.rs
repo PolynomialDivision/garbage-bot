@@ -24,7 +24,7 @@ pub(crate) enum GarbageCommand {
 
 /// The `!garbage` verbs, in the order of the help. A reply's quoted fallback
 /// makes a message no command, as before the table.
-const COMMANDS: Commands = Commands::family(
+pub(crate) const COMMANDS: Commands = Commands::family(
     "garbage",
     &[
         Spec::new("", "📋", "next per type"),

@@ -31,22 +31,14 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use futures_util::FutureExt;
 use mxbot_common::{
-    admin::Dispatch,
     command::{Commands, Parsed, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
+    dispatch::{Command, Event, InboundBuilder, Reaction, Redaction},
     format::{html_escape as escape_html, Message, Notify},
     matrix_sdk::{
         self,
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::{
-                reaction::OriginalSyncReactionEvent,
-                room::message::{MessageType, OriginalSyncRoomMessageEvent},
-                room::redaction::OriginalSyncRoomRedactionEvent,
-            },
-            EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId,
-        },
-        Room, RoomState,
+        ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId},
+        Room,
     },
     reaction, reply,
     send::{self, SendKey},
@@ -117,6 +109,7 @@ where
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("garbage_bot");
 
     let test_mode = std::env::args().any(|a| a == "--test");
@@ -219,7 +212,7 @@ async fn main() -> Result<()> {
         health.consecutive_failures += 1;
     }
 
-    install_handlers(&state);
+    inbound(&state).start().await?;
 
     // Scheduler. Supervised: if it ends, the bot exits and Docker restarts
     // it; a round that hangs makes the container unhealthy. Pauses are at
@@ -246,67 +239,27 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// What the bot receives: the admin console, `!garbage` commands, ✅ on the reminder and
-/// their retraction.
-fn install_handlers(state: &BotState) {
-    let bot = state.bot.clone();
-    // In-room messages: admin console first, then !garbage commands.
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let state = state.clone();
+/// What the bot receives: `!garbage` commands in any room it is in (the admin console runs in
+/// the pipeline), ✅ on the reminder and their retraction.
+fn inbound(state: &BotState) -> InboundBuilder {
+    let (commands, reactions, redactions) = (state.clone(), state.clone(), state.clone());
+    state
+        .bot
+        .inbound()
+        .commands(COMMANDS)
+        .on_command(move |event: Event, command: Command| {
+            let state = commands.clone();
             async move {
-                if ev.sender == state.bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                if state
-                    .bot
-                    .admin
-                    .handle(&room, &ev, encryption.as_ref())
-                    .await
-                    == Dispatch::Handled
-                {
-                    return;
-                }
-
-                let MessageType::Text(ref text) = ev.content.msgtype else {
-                    return;
-                };
-                if let Some(cmd) = parse_garbage_command(text.body.trim()) {
-                    spawn_logged(
-                        "garbage-command",
-                        handle_garbage_command(state.clone(), room, cmd, ev.sender.clone()),
-                    );
+                // the table's own reading, words after a verb included (`Help`)
+                if let Some(cmd) = parse_garbage_command(command.said.raw_body()) {
+                    handle_garbage_command(state, event.room, cmd, event.sender).await;
                 }
             }
-        }
-    });
-
-    // Reactions
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncReactionEvent, room: Room| {
-            let state = state.clone();
-            async move {
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                spawn_logged("reaction-handler", handle_reaction(state, room, ev));
-            }
-        }
-    });
-
-    // Retracted reactions
-    bot.client.add_event_handler({
-        let state = state.clone();
-        move |ev: OriginalSyncRoomRedactionEvent, room: Room| {
-            let state = state.clone();
-            async move {
-                if room.state() != RoomState::Joined || ev.sender == state.bot.user_id {
-                    return;
-                }
-                spawn_logged("redaction-handler", handle_redaction(state, ev));
-            }
-        }
-    });
+        })
+        .on_reaction(move |event: Event, reaction: Reaction| {
+            handle_reaction(reactions.clone(), event, reaction)
+        })
+        .on_redaction(move |event: Event, redaction: Redaction| {
+            handle_redaction(redactions.clone(), event, redaction)
+        })
 }

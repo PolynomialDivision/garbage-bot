@@ -4,15 +4,11 @@ use super::*;
 
 // ── Reaction handler ──────────────────────────────────────────────────────────
 
-pub(crate) async fn handle_reaction(state: BotState, room: Room, ev: OriginalSyncReactionEvent) {
-    // Ignore the bot's own seed reaction. It only exists to show users the button.
-    if ev.sender == state.bot.user_id {
+pub(crate) async fn handle_reaction(state: BotState, event: Event, reaction: Reaction) {
+    if !is_done_reaction(&reaction.key) {
         return;
     }
-    if !is_done_reaction(&ev.content.relates_to.key) {
-        return;
-    }
-    let related_id = ev.content.relates_to.event_id.to_string();
+    let related_id = reaction.target.to_string();
     let is_reminder = {
         let persisted = state.persisted.lock().await;
         persisted
@@ -24,13 +20,10 @@ pub(crate) async fn handle_reaction(state: BotState, room: Room, ev: OriginalSyn
         return; // not the current reminder
     }
 
-    let name = room
-        .get_member(ev.sender.as_ref())
+    let name = event
+        .sender_name()
         .await
-        .ok()
-        .flatten()
-        .and_then(|m| m.display_name().map(str::to_owned))
-        .unwrap_or_else(|| ev.sender.localpart().to_owned());
+        .unwrap_or_else(|| event.sender.localpart().to_owned());
 
     let posted = {
         let mut persisted = state.persisted.lock().await;
@@ -41,10 +34,10 @@ pub(crate) async fn handle_reaction(state: BotState, room: Room, ev: OriginalSyn
         else {
             return;
         };
-        let reaction_id = ev.event_id.to_string();
+        let reaction_id = event.event_id.to_string();
         if !add_confirmation(
             posted,
-            ev.sender.as_str(),
+            event.sender.as_str(),
             &name,
             reminder_now_utc(),
             &reaction_id,
@@ -110,8 +103,8 @@ pub(crate) fn remove_confirmation_reaction(posted: &mut PostedReminder, reaction
 }
 
 /// A retracted ✅ on the current reminder takes the confirmation back.
-pub(crate) async fn handle_redaction(state: BotState, ev: OriginalSyncRoomRedactionEvent) {
-    let Some(redacted) = ev.content.redacts.clone().or_else(|| ev.redacts.clone()) else {
+pub(crate) async fn handle_redaction(state: BotState, event: Event, redaction: Redaction) {
+    let Some(redacted) = redaction.target else {
         return;
     };
     let withdrawn = {
@@ -127,7 +120,10 @@ pub(crate) async fn handle_redaction(state: BotState, ev: OriginalSyncRoomRedact
         save_persisted_state(&state.reminder_state_path, &persisted).await;
         date
     };
-    info!("{} withdrew their confirmation for {withdrawn}", ev.sender);
+    info!(
+        "{} withdrew their confirmation for {withdrawn}",
+        event.sender
+    );
     edit_reminder_messages(&state).await;
 }
 

@@ -6,7 +6,7 @@ use mxbot_common::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation,
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const HOUSE: &str = "!house:example.org";
@@ -18,6 +18,7 @@ const ALICE: &str = "@alice:example.org";
 struct Garbage {
     server: Homeserver,
     state: BotState,
+    inbound: mxbot_common::dispatch::Inbound,
     store: PathBuf,
 }
 
@@ -96,10 +97,11 @@ async fn garbage_bot() -> Garbage {
         bsr_health: Arc::new(Mutex::new(SourceHealth::default())),
         br_health: Arc::new(Mutex::new(SourceHealth::default())),
     };
-    install_handlers(&state);
+    let inbound = inbound(&state).start().await.unwrap();
     Garbage {
         server,
         state,
+        inbound,
         store,
     }
 }
@@ -107,18 +109,18 @@ async fn garbage_bot() -> Garbage {
 impl Garbage {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.state.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
-    /// What the bot sent, as (room, first line, relation type), sorted: handlers of one sync
-    /// run side by side.
+    /// What the bot sent, as (room, first line, relation type), sorted (the order of one
+    /// sync's answers is not what the test is about).
     async fn sent(&self) -> Vec<(String, String, String)> {
         let mut sent: Vec<_> = self
             .server
@@ -304,4 +306,18 @@ async fn what_the_bot_answers_and_counts_and_what_not() {
             line(ELSEWHERE, VERSION, "-"),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_command_the_server_sends_twice_is_answered_once() {
+    let garbage = garbage_bot().await;
+    let asked = || {
+        from(HOUSE, ALICE)
+            .text_msg("!garbage version")
+            .event_id(event_id!("$asked"))
+            .into_raw_sync()
+    };
+    garbage.deliver(HOUSE, vec![asked()]).await;
+    garbage.deliver(HOUSE, vec![asked()]).await;
+    assert_eq!(garbage.sent().await, [line(HOUSE, VERSION, "-")]);
 }
