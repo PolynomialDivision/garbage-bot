@@ -1,6 +1,8 @@
 mod commands;
 mod config;
 mod confirm;
+#[cfg(test)]
+mod inbound_tests;
 mod message;
 mod schedule;
 mod sources;
@@ -217,6 +219,37 @@ async fn main() -> Result<()> {
         health.consecutive_failures += 1;
     }
 
+    install_handlers(&state);
+
+    // Scheduler. Supervised: if it ends, the bot exits and Docker restarts
+    // it; a round that hangs makes the container unhealthy. Pauses are at
+    // most 15 minutes, so an hour is three of them plus their rounds.
+    if test_mode {
+        spawn_logged("test-reminder", {
+            let state = state.clone();
+            async move {
+                info!("Test mode: sending next upcoming reminder immediately");
+                send_test_reminder(&state).await;
+                info!("Test reminder sent. Waiting for reactions (Ctrl+C to quit)...");
+            }
+        });
+    } else {
+        supervise_ticking(
+            "reminder scheduler",
+            Duration::from_secs(60 * 60),
+            |alive| run_scheduler(state.clone(), alive),
+        );
+    }
+
+    info!("Starting Matrix sync...");
+    bot.initial_sync().await;
+    bot.run().await
+}
+
+/// What the bot receives: the admin console, `!garbage` commands, ✅ on the reminder and
+/// their retraction.
+fn install_handlers(state: &BotState) {
+    let bot = state.bot.clone();
     // In-room messages: admin console first, then !garbage commands.
     bot.client.add_event_handler({
         let state = state.clone();
@@ -276,28 +309,4 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    // Scheduler. Supervised: if it ends, the bot exits and Docker restarts
-    // it; a round that hangs makes the container unhealthy. Pauses are at
-    // most 15 minutes, so an hour is three of them plus their rounds.
-    if test_mode {
-        spawn_logged("test-reminder", {
-            let state = state.clone();
-            async move {
-                info!("Test mode: sending next upcoming reminder immediately");
-                send_test_reminder(&state).await;
-                info!("Test reminder sent. Waiting for reactions (Ctrl+C to quit)...");
-            }
-        });
-    } else {
-        supervise_ticking(
-            "reminder scheduler",
-            Duration::from_secs(60 * 60),
-            |alive| run_scheduler(state.clone(), alive),
-        );
-    }
-
-    info!("Starting Matrix sync...");
-    bot.initial_sync().await;
-    bot.run().await
 }
