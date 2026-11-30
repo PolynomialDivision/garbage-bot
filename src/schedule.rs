@@ -133,6 +133,12 @@ impl Scheduler {
         Self::build(state, None)
     }
 
+    /// [`Scheduler::new`] reporting to `alive`, as [`run_scheduler`] does.
+    #[cfg(test)]
+    pub(crate) fn reporting(state: BotState, alive: &Alive) -> Self {
+        Self::build(state, Some(alive))
+    }
+
     fn build(state: BotState, alive: Option<&Alive>) -> Self {
         let settings = state.settings.clone();
         // From the reminder time until that day ends, as before: a restart late in the

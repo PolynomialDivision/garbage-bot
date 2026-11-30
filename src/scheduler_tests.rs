@@ -334,3 +334,61 @@ async fn no_follow_up_after_six_on_the_collection_day_also_after_a_night_down() 
     scheduler.round(at(day(), 5, 59)).await;
     assert_eq!(follow_ups(early.server.sent().await), 2);
 }
+
+/// An evening without a collection the next day is planned, not late: the status file shows
+/// the next evening as due (no BotScheduledPostMissed half an hour on), no failure, nothing
+/// posted, nothing given up at midnight. A pickup that comes into the schedule later that
+/// evening still gets its reminder.
+#[tokio::test]
+async fn an_evening_without_a_collection_shows_the_next_evening_as_due() {
+    use mxbot_common::supervise::{report, snapshot, Outcome as Round};
+    let name = "garbage reminder without a collection under test";
+    let status = || {
+        snapshot()
+            .into_iter()
+            .find(|t| t.name == name)
+            .expect("listed")
+    };
+    let next_evening = || Some(std::time::SystemTime::from(at(day(), 18, 0)));
+    let garbage = with_state(
+        json!({"last_sent_date": (day() - chrono::Duration::days(7)).to_string()}),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::reporting(garbage.state.clone(), &report(name));
+    scheduler.round(eve(18, 0)).await;
+    scheduler.round(eve(18, 15)).await;
+    scheduler.round(eve(18, 45)).await;
+    assert!(posted(&garbage).await.is_empty());
+    let t = status();
+    assert_eq!(t.next_due, next_evening());
+    assert_eq!(t.last_outcome, Some(Round::Idle));
+    assert_eq!((t.failed_total, t.gave_up_total), (0, 0));
+
+    // Midnight ends that evening with nothing: no give-up, the next evening still due.
+    let quiet = with_state(
+        json!({"last_sent_date": (day() - chrono::Duration::days(7)).to_string()}),
+        720,
+    )
+    .await;
+    let other = "garbage reminder at midnight under test";
+    let mut at_midnight = Scheduler::reporting(quiet.state.clone(), &report(other));
+    at_midnight.round(eve(18, 0)).await;
+    at_midnight.round(eve(23, 50)).await;
+    at_midnight.round(at(day(), 0, 0)).await;
+    let t = snapshot().into_iter().find(|t| t.name == other).unwrap();
+    assert_eq!((t.failed_total, t.gave_up_total), (0, 0));
+    assert_eq!(t.next_due, next_evening());
+    assert!(posted(&quiet).await.is_empty());
+
+    // The schedule has a pickup for the next day later that evening: the reminder goes out.
+    garbage.state.persisted.lock().await.bsr_cache = vec![Pickup {
+        date: day(),
+        label: "Bio".to_owned(),
+    }];
+    scheduler.round(eve(21, 0)).await;
+    assert_eq!(reminders(&garbage).await, both());
+    let t = status();
+    assert_eq!(t.last_outcome, Some(Round::Ok));
+    assert_eq!(t.next_due, next_evening());
+}
