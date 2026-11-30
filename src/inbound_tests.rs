@@ -9,6 +9,7 @@ use mxbot_common::{
     },
     testing::{deliver, events, security, Homeserver},
 };
+use serde_json::{json, Value};
 
 const HOUSE: &str = "!house:example.org";
 const ELSEWHERE: &str = "!elsewhere:example.org";
@@ -43,8 +44,34 @@ async fn garbage_bot() -> Garbage {
 
 /// [`garbage_bot`], its pipeline started through `first` (a clock for its ledger's first start).
 async fn garbage_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) -> Garbage {
-    let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("garbage-inbound-{}", TransactionId::new()));
+    let tomorrow = reminder_now().date_naive() + chrono::Duration::days(1);
+    let persisted = PersistedState {
+        posted: Some(PostedReminder {
+            date: tomorrow,
+            pickups: vec![Pickup {
+                date: tomorrow,
+                label: "Bio".to_owned(),
+            }],
+            event_ids: HashMap::from([(HOUSE.to_owned(), "$reminder".to_owned())]),
+            sent_at: reminder_now_utc(),
+            confirmations: Vec::new(),
+            followup_sent: false,
+            followup_at: None,
+            followup_event_ids: HashMap::new(),
+        }),
+        ..PersistedState::default()
+    };
+    start(store, persisted, first).await
+}
+
+/// The bot with `persisted` (its reminder state) in `store`, joined as [`garbage_bot`] says.
+async fn start(
+    store: PathBuf,
+    persisted: PersistedState,
+    first: impl FnOnce(InboundBuilder) -> InboundBuilder,
+) -> Garbage {
+    let server = Homeserver::new().await;
     let bot = server
         .start_bot(
             &store,
@@ -73,23 +100,6 @@ async fn garbage_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) 
     )
     .await
     .unwrap();
-    let tomorrow = reminder_now().date_naive() + chrono::Duration::days(1);
-    let persisted = PersistedState {
-        posted: Some(PostedReminder {
-            date: tomorrow,
-            pickups: vec![Pickup {
-                date: tomorrow,
-                label: "Bio".to_owned(),
-            }],
-            event_ids: HashMap::from([(HOUSE.to_owned(), "$reminder".to_owned())]),
-            sent_at: reminder_now_utc(),
-            confirmations: Vec::new(),
-            followup_sent: false,
-            followup_at: None,
-            followup_event_ids: HashMap::new(),
-        }),
-        ..PersistedState::default()
-    };
     let state = BotState {
         bot,
         bsr_schedule_id: Arc::new(Mutex::new(None)),
@@ -325,6 +335,131 @@ async fn what_the_bot_answers_and_counts_and_what_not() {
             line(ELSEWHERE, VERSION, "-"),
         ]
     );
+}
+
+/// The edits the bot sent, as (target, first line of the new text, its `m.mentions`, the
+/// edit's own `m.mentions`), in order.
+fn edits(sent: &[mxbot_common::testing::Sent]) -> Vec<(String, String, Value, Value)> {
+    sent.iter()
+        .filter(|s| s.rel_type() == Some("m.replace"))
+        .map(|s| {
+            let new = &s.content["m.new_content"];
+            (
+                s.relates_to().unwrap().to_owned(),
+                new["body"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .to_owned(),
+                new["m.mentions"].clone(),
+                s.content["m.mentions"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// A reminder and its follow-up posted by the image before the update, as its state file has
+/// them: a ✅ edits both in place, a second ✅ of the same person or taking that one back edits
+/// nothing, taking the last one back edits both back; quietly (`@room` was there already).
+/// The state file keeps its format.
+#[tokio::test]
+async fn the_reminder_and_its_follow_up_are_edited_in_place_after_an_update() {
+    let store = std::env::temp_dir().join(format!("garbage-inbound-{}", TransactionId::new()));
+    std::fs::create_dir_all(&store).unwrap();
+    let tomorrow = reminder_now().date_naive() + chrono::Duration::days(1);
+    // as the image before this one wrote it
+    let old = format!(
+        r#"{{"bsr_cache":[],"br_cache":[],"last_checked_date":"{tomorrow}","last_sent_date":"{tomorrow}","last_expired_date":null,"pending_reminder":null,"posted":{{"date":"{tomorrow}","pickups":[{{"date":"{tomorrow}","label":"Bio"}}],"event_ids":{{"{HOUSE}":"$reminder"}},"sent_at":"2026-11-29T19:00:00Z","confirmations":[],"followup_sent":true,"followup_at":"2026-11-29T21:00:00Z","followup_event_ids":{{"{HOUSE}":"$followup"}}}},"bsr_lookup":null}}"#
+    );
+    std::fs::write(store.join("reminder_state.json"), old).unwrap();
+    let persisted = load_persisted_state(&store.join("reminder_state.json")).await;
+    let garbage = start(store.clone(), persisted, |inbound| inbound).await;
+    let alice = from(HOUSE, ALICE);
+    let quiet = json!({"room": true});
+
+    garbage
+        .deliver(
+            HOUSE,
+            vec![alice
+                .reaction(event_id!("$reminder"), "✅")
+                .event_id(event_id!("$check"))
+                .into_raw_sync()],
+        )
+        .await;
+    let sent = garbage.server.sent().await;
+    let done = edits(&sent);
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert_eq!(done[0].0, "$reminder");
+    assert!(done[0].1.starts_with("✅ Done by alice ("), "{}", done[0].1);
+    assert_eq!((&done[0].2, &done[0].3), (&quiet, &json!({})));
+    assert_eq!(done[1].0, "$followup");
+    assert!(
+        done[1].1.starts_with("✅ Bins are out. Thanks, alice ("),
+        "{}",
+        done[1].1
+    );
+    assert_eq!((&done[1].2, &done[1].3), (&quiet, &json!({})));
+
+    // a second tick of hers, and taking that one back: nothing to change
+    garbage
+        .deliver(
+            HOUSE,
+            vec![
+                alice
+                    .reaction(event_id!("$reminder"), "✔️")
+                    .event_id(event_id!("$again"))
+                    .into_raw_sync(),
+                alice
+                    .redaction(event_id!("$again"))
+                    .event_id(event_id!("$unagain"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(edits(&garbage.server.sent().await).len(), 2);
+
+    // her last one taken back: both read as before
+    garbage
+        .deliver(
+            HOUSE,
+            vec![alice
+                .redaction(event_id!("$check"))
+                .event_id(event_id!("$uncheck"))
+                .into_raw_sync()],
+        )
+        .await;
+    let back = edits(&garbage.server.sent().await)[2..].to_vec();
+    assert_eq!(
+        back.iter()
+            .map(|(target, line, _, _)| (target.as_str(), line.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("$reminder", "👉 Tap ✅ when done."),
+            ("$followup", "👉 Tap ✅ on the reminder once they're out."),
+        ]
+    );
+    assert_eq!((&back[0].2, &back[0].3), (&quiet, &json!({})));
+    assert_eq!((&back[1].2, &back[1].3), (&quiet, &json!({})));
+    // no new message, no new button
+    assert!(garbage
+        .server
+        .sent()
+        .await
+        .iter()
+        .all(|s| s.rel_type() == Some("m.replace")));
+
+    // the file keeps its format: where the messages are, who confirmed
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(store.join("reminder_state.json")).unwrap())
+            .unwrap();
+    assert_eq!(file["posted"]["event_ids"], json!({HOUSE: "$reminder"}));
+    assert_eq!(
+        file["posted"]["followup_event_ids"],
+        json!({HOUSE: "$followup"})
+    );
+    assert_eq!(file["posted"]["confirmations"], json!([]));
 }
 
 #[tokio::test]
