@@ -290,3 +290,47 @@ async fn a_reminder_given_up_as_too_late_is_not_started_again_that_evening() {
     assert!(reminders(&garbage).await.is_empty());
     assert_eq!(file(&garbage)["pending_reminder"], Value::Null);
 }
+
+/// The follow-up is no use once the morning of the collection day has come (06:00): a bot that
+/// was down overnight does not send it then, and does not send it later either. Up before
+/// 06:00, it still goes out.
+#[tokio::test]
+async fn no_follow_up_after_six_on_the_collection_day_also_after_a_night_down() {
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+        }),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(eve(18, 0)).await;
+    let follow_ups = |sent: Vec<mxbot_common::testing::Sent>| {
+        sent.into_iter()
+            .filter(|s| s.first_line().starts_with("⏰"))
+            .count()
+    };
+    // Down from 19:00 until 06:30.
+    restart(&garbage).await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(at(day(), 6, 30)).await;
+    scheduler.round(at(day(), 7, 0)).await;
+    assert_eq!(follow_ups(garbage.server.sent().await), 0);
+
+    // Up again at 05:59: it goes out.
+    let early = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+        }),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(early.state.clone());
+    scheduler.round(eve(18, 0)).await;
+    restart(&early).await;
+    let mut scheduler = Scheduler::new(early.state.clone());
+    scheduler.round(at(day(), 5, 59)).await;
+    assert_eq!(follow_ups(early.server.sent().await), 2);
+}

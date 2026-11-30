@@ -156,7 +156,7 @@ impl Scheduler {
             state,
             reminder,
             deliveries,
-            // However late, as before: only due before 06:00 on the collection day.
+            // However late, but not from 06:00 on the collection day on (`FollowUp::until`).
             followup: Once::new("follow-up", Duration::MAX),
         }
     }
@@ -338,6 +338,12 @@ impl Book for FollowUp<'_> {
 
     fn at(&self, entry: &Self::Entry) -> Option<DateTime<chrono::Utc>> {
         Some(entry.1)
+    }
+
+    /// From 06:00 on the collection day it is no use (the bins are out or it is too late),
+    /// also when the bot was down at its time.
+    fn until(&self, entry: &Self::Entry) -> Option<DateTime<chrono::Utc>> {
+        Some(followup_deadline(entry.0))
     }
 
     async fn take(&self, entry: &Self::Entry, now: DateTime<chrono::Utc>) -> anyhow::Result<()> {

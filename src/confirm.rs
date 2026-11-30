@@ -283,11 +283,14 @@ pub(crate) fn followup_due_at(
         return None;
     }
     let due = posted.sent_at + followup_after;
-    let deadline = zone().at(posted
-        .date
+    (due < followup_deadline(posted.date)).then_some(due)
+}
+
+/// When a follow-up for the collection on `date` is no use any more: 06:00 that day.
+pub(crate) fn followup_deadline(date: NaiveDate) -> DateTime<chrono::Utc> {
+    zone().at(date
         .and_hms_opt(LAST_FOLLOWUP_HOUR, 0, 0)
-        .expect("valid time"));
-    (due < deadline).then_some(due)
+        .expect("valid time"))
 }
 
 /// The follow-up as posted at `now`, or (once someone confirmed) turned
