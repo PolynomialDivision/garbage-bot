@@ -489,37 +489,13 @@ async fn the_reminder_and_its_follow_up_are_edited_in_place_after_an_update() {
     assert_eq!(file["posted"]["confirmations"], json!([]));
 }
 
-/// Message sends answered 503 while it is set (a homeserver restarting), else taken.
-#[derive(Clone, Default)]
-struct Away(Arc<std::sync::atomic::AtomicBool>);
-
-impl mxbot_common::testing::wiremock::Respond for Away {
-    fn respond(
-        &self,
-        request: &mxbot_common::testing::wiremock::Request,
-    ) -> mxbot_common::testing::wiremock::ResponseTemplate {
-        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-            return mxbot_common::testing::matrix_error(503, "M_UNKNOWN");
-        }
-        let txn = request
-            .url
-            .path()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        mxbot_common::testing::wiremock::ResponseTemplate::new(200)
-            .set_body_json(json!({ "event_id": format!("$ev-{txn}") }))
-    }
-}
-
 /// A ✅ while the homeserver restarts: counted, and the reminder shows it once the server is
 /// back, also when the bot restarted meanwhile (before: the edit was lost after its tries).
 #[tokio::test]
 async fn a_tick_while_the_homeserver_is_away_shows_on_the_reminder_once_it_is_back() {
     let garbage = garbage_bot().await;
-    let away = Away::default();
-    away.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let away = mxbot_common::testing::Away::default();
+    away.set(true);
     mxbot_common::testing::wiremock::Mock::given(
         mxbot_common::testing::wiremock::matchers::path_regex(r"/send/m\.room\.message/"),
     )
@@ -540,7 +516,7 @@ async fn a_tick_while_the_homeserver_is_away_shows_on_the_reminder_once_it_is_ba
     // tried, refused
     let tried = garbage.server.sent().await.len();
     assert!(!edits(&garbage.server.sent().await).is_empty());
-    away.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    away.set(false);
 
     // the bot restarts; the server is back
     let live = open_live(&garbage.state.bot, &garbage.store, &garbage.state.persisted).await;
