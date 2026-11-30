@@ -283,14 +283,11 @@ pub(crate) fn followup_due_at(
         return None;
     }
     let due = posted.sent_at + followup_after;
-    let deadline = resolve_local(
-        &reminder_tz(),
-        posted
-            .date
-            .and_hms_opt(LAST_FOLLOWUP_HOUR, 0, 0)
-            .expect("valid time"),
-    );
-    (due < deadline.to_utc()).then_some(due)
+    let deadline = zone().at(posted
+        .date
+        .and_hms_opt(LAST_FOLLOWUP_HOUR, 0, 0)
+        .expect("valid time"));
+    (due < deadline).then_some(due)
 }
 
 /// The follow-up as posted at `now`, or (once someone confirmed) turned
@@ -315,32 +312,16 @@ pub(crate) fn followup_text(posted: &PostedReminder, now: DateTime<Tz>) -> (Stri
     (plain, html)
 }
 
-/// Post the follow-up once, as a reply to the reminder in each room.
-pub(crate) async fn maybe_send_followup(state: &BotState, now: DateTime<Tz>) {
-    let Some(followup_after) = state.followup_after() else {
-        return;
+/// Post the follow-up, as a reply to the reminder in each room (the schedule marked it as sent
+/// at `now` first: one follow-up at most, even if a send fails).
+pub(crate) async fn send_followup(
+    state: &BotState,
+    now: DateTime<chrono::Utc>,
+) -> mxbot_common::schedule::Outcome {
+    let Some(posted) = state.persisted.lock().await.posted.clone() else {
+        return mxbot_common::schedule::Outcome::Skipped;
     };
-    let posted = {
-        let mut persisted = state.persisted.lock().await;
-        let Some(posted) = persisted.posted.as_mut() else {
-            return;
-        };
-        match followup_due_at(posted, followup_after) {
-            Some(due) if now.to_utc() >= due => {}
-            Some(_) => return,
-            None => {
-                return;
-            }
-        }
-        // Marked before sending: one follow-up at most, even if a send fails.
-        posted.followup_sent = true;
-        posted.followup_at = Some(now.to_utc());
-        let posted = posted.clone();
-        save_persisted_state(&state.reminder_state_path, &persisted).await;
-        posted
-    };
-
-    let (plain, html) = followup_text(&posted, now);
+    let (plain, html) = followup_text(&posted, now.with_timezone(&reminder_tz()));
     for room in state.bot.broadcast_rooms() {
         let Some(event_id) = posted
             .event_ids
@@ -369,4 +350,5 @@ pub(crate) async fn maybe_send_followup(state: &BotState, now: DateTime<Tz>) {
             Err(e) => error!("Failed to send follow-up to {}: {e}", room.room_id()),
         }
     }
+    mxbot_common::schedule::Outcome::Done
 }

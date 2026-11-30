@@ -1,121 +1,43 @@
-//! The reminder scheduler: timing, delivery with retries, test reminders.
+//! The reminder on `mxbot_common::schedule`: a daily job at `reminder_time` (a setting) that
+//! decides the next day's reminder and keeps it as pending in `reminder_state.json` before
+//! anything is sent, until that day ends; the pending reminder taken into every room (the rooms
+//! that have it are never sent to again, also after a restart), retried with backoff until it
+//! is everywhere or too late; and the follow-up when nobody confirmed, as a one-time slot.
 
 use super::*;
+use mxbot_common::schedule::{
+    self, Book, Deliver, Deliveries, Delivery, Job, Ledger, Once, Outcome, Pending, Rounds, Rule,
+    Runner, Settled, Slot,
+};
 
-/// Resolve a naive local wall-clock time against a timezone, handling the two
-/// DST edge cases `TimeZone::from_local_datetime` can return:
-/// - "spring forward" gap (e.g. 02:30 doesn't exist), nudge forward until it
-///   resolves, so a reminder time that falls in the gap fires slightly late
-///   instead of never firing.
-/// - "fall back" overlap (e.g. 02:30 happens twice), pick the earlier
-///   occurrence, so the reminder fires at the first opportunity.
-pub(crate) fn resolve_local<Tz: TimeZone>(tz: &Tz, naive: chrono::NaiveDateTime) -> DateTime<Tz> {
-    match tz.from_local_datetime(&naive) {
-        LocalResult::Single(dt) => dt,
-        LocalResult::Ambiguous(earlier, _later) => earlier,
-        LocalResult::None => {
-            // DST gaps are at most a couple of hours; try a few nudges before
-            // giving up (would only happen for a pathological reminder_time).
-            (1..=4)
-                .find_map(
-                    |h| match tz.from_local_datetime(&(naive + chrono::Duration::hours(h))) {
-                        LocalResult::Single(dt) => Some(dt),
-                        _ => None,
-                    },
-                )
-                .unwrap_or_else(|| {
-                    tz.from_local_datetime(&naive)
-                        .earliest()
-                        .expect("timezone resolution")
-                })
-        }
-    }
+/// A round every 15 minutes at least: an empty day is looked at again that often.
+const ROUND: Duration = Duration::from_secs(15 * 60);
+
+/// What a reminder takes into the rooms: the collection date and its pickups.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Reminder {
+    pub(crate) date: NaiveDate,
+    pub(crate) pickups: Vec<Pickup>,
 }
 
-/// The next instant `target_time` occurs at or after `now`, in `now`'s
-/// timezone: today if `target_time` hasn't passed yet, otherwise tomorrow.
-/// DST-aware: computed via `resolve_local` rather than naive datetime
-/// subtraction, which would be off by an hour on the two DST-transition days.
-pub(crate) fn next_reminder_datetime<Tz: TimeZone>(
-    now: DateTime<Tz>,
-    target_time: NaiveTime,
-) -> DateTime<Tz> {
-    let today = now.date_naive();
-    let candidate_date = if now.time() < target_time {
-        today
-    } else {
-        today + chrono::Duration::days(1)
-    };
-    resolve_local(&now.timezone(), candidate_date.and_time(target_time))
+/// A reminder decided (pickups and date) and kept before any send, with the rooms that have
+/// it: `pending_reminder` in the state file, its fields as before.
+pub(crate) type PendingReminder = Pending<Reminder>;
+
+/// The reminder's rule: every day at `time`, in [`zone`].
+pub(crate) fn reminder_rule(time: TimeOfDay) -> Rule {
+    Rule::daily(time)
 }
 
-/// Bounded exponential backoff for reminder-delivery retries: 5s, 10s, 20s...
-/// capped at 5 minutes. Deliberately has no max-attempt cutoff. A reminder
-/// must keep retrying until delivered, not give up and disappear.
-pub(crate) fn backoff_delay(attempt: u32) -> Duration {
-    let secs = 5u64.saturating_mul(1u64 << attempt.min(6));
-    Duration::from_secs(secs.min(300))
-}
-
-/// Whether a pending reminder has been retrying for longer than
-/// `max_lateness`: the bounded counterpart to `backoff_delay`'s unbounded
-/// attempt count. Retries are unlimited *in number* but not in *time*: past
-/// this point the reminder's "put them out tonight" content is actively
-/// wrong, so delivering it would mislead rather than help.
+/// Whether a pending reminder is past being useful at `now`: the collection day has begun, or
+/// it is `max_lateness` old. Its "put them out tonight" would be wrong by then.
 pub(crate) fn is_pending_expired(
     pending: &PendingReminder,
     now: DateTime<Tz>,
     max_lateness: chrono::Duration,
 ) -> bool {
-    now.date_naive() >= pending.date
-        || now.to_utc().signed_duration_since(pending.created_at) > max_lateness
-}
-
-pub(crate) fn format_duration_minutes(d: chrono::Duration) -> String {
-    let total_minutes = d.num_minutes().max(0);
-    format!("{}h{:02}m", total_minutes / 60, total_minutes % 60)
-}
-
-/// Room IDs (as strings) that still need this reminder sent.
-pub(crate) fn rooms_pending_delivery(
-    pending: &PendingReminder,
-    joined_room_ids: &[String],
-) -> Vec<String> {
-    joined_room_ids
-        .iter()
-        .filter(|id| !pending.sent_room_ids.contains(*id))
-        .cloned()
-        .collect()
-}
-
-/// True once every currently-joined room has received the reminder. False
-/// (not true) if there are no joined rooms at all. Nothing has actually been
-/// delivered yet, so it must not be mistaken for "done".
-pub(crate) fn is_fully_delivered(pending: &PendingReminder, joined_room_ids: &[String]) -> bool {
-    !joined_room_ids.is_empty()
-        && joined_room_ids
-            .iter()
-            .all(|id| pending.sent_room_ids.contains(id))
-}
-
-/// Pure: whether a new reminder should be created right now, and for which
-/// date. Returns `None` if it's not due yet, one is already pending, or
-/// today's slot was already evaluated (sent or found empty).
-pub(crate) fn should_start_new_reminder(
-    now_date: NaiveDate,
-    now_time: NaiveTime,
-    target_time: NaiveTime,
-    last_sent_date: Option<NaiveDate>,
-    has_pending: bool,
-) -> Option<NaiveDate> {
-    if has_pending || now_time < target_time {
-        return None;
-    }
-    let target_date = now_date + chrono::Duration::days(1);
-    if last_sent_date == Some(target_date) {
-        return None;
-    }
-    Some(target_date)
+    let collection_day = zone().at(pending.date.and_time(NaiveTime::MIN));
+    pending.expired(now.to_utc(), max_lateness, collection_day)
 }
 
 pub(crate) fn reminder_transaction_id(
@@ -157,126 +79,6 @@ pub(crate) async fn deliver_reminder_to_room(
     Ok(event_id)
 }
 
-/// Attempt to complete delivery of the persisted pending reminder, if any.
-/// Safe to call repeatedly: rooms already in `sent_room_ids` are skipped, so
-/// retries (and restart recovery, since `pending_reminder` is loaded straight
-/// from disk) never duplicate a send. Only marks the reminder as sent once
-/// every currently-joined room has it.
-pub(crate) async fn resolve_pending_reminder(state: &BotState, now: DateTime<Tz>) -> Resolved {
-    let pending = { state.persisted.lock().await.pending_reminder.clone() };
-    let Some(mut pending) = pending else {
-        return Resolved::NothingPending;
-    };
-
-    if is_pending_expired(&pending, now, state.max_lateness()) {
-        error!(
-            "Reminder for {} expired unsent: still pending after {}, {}/{} room(s) confirmed, {} attempt(s): giving up rather than deliver stale \"put them out tonight\" info",
-            pending.date,
-            format_duration_minutes(now.to_utc() - pending.created_at),
-            pending.sent_room_ids.len(),
-            state.bot.broadcast_rooms().len(),
-            pending.attempt
-        );
-        let mut persisted = state.persisted.lock().await;
-        persisted.pending_reminder = None;
-        persisted.last_expired_date = Some(pending.date);
-        save_persisted_state(&state.reminder_state_path, &persisted).await;
-        return Resolved::Expired(pending.date);
-    }
-
-    let rooms = state.bot.broadcast_rooms();
-    let joined_ids: Vec<String> = rooms.iter().map(|r| r.room_id().to_string()).collect();
-    let targets = rooms_pending_delivery(&pending, &joined_ids);
-
-    if joined_ids.is_empty() {
-        warn!(
-            "Reminder for {} still pending, no joined rooms yet (attempt {})",
-            pending.date,
-            pending.attempt + 1
-        );
-    }
-
-    let (plain, html) = build_reminder(&pending.pickups, pending.date, &state.waste_colors, None);
-    for room in &rooms {
-        let room_id = room.room_id().to_string();
-        if !targets.contains(&room_id) {
-            continue;
-        }
-        let transaction_id = reminder_transaction_id(&pending, &room_id);
-        match deliver_reminder_to_room(room, &plain, &html, Some(transaction_id)).await {
-            Ok(event_id) => {
-                info!(
-                    "Reminder delivered: room={room_id} date={} event_id={event_id}",
-                    pending.date
-                );
-                // Recorded right away so an immediate ✅ is already matched.
-                record_posted_at(
-                    &mut *state.persisted.lock().await,
-                    &pending.pickups,
-                    pending.date,
-                    vec![(room_id.clone(), event_id.to_string())],
-                    now.to_utc(),
-                );
-                pending.sent_room_ids.insert(room_id);
-            }
-            Err(e) => error!(
-                "Reminder send failed: room={room_id} date={} attempt={} error={e}",
-                pending.date,
-                pending.attempt + 1
-            ),
-        }
-    }
-
-    let mut persisted = state.persisted.lock().await;
-    let resolved = if is_fully_delivered(&pending, &joined_ids) {
-        info!("Reminder for {} fully delivered", pending.date);
-        persisted.last_sent_date = Some(pending.date);
-        persisted.pending_reminder = None;
-        Resolved::Delivered
-    } else {
-        let date = pending.date;
-        pending.attempt += 1;
-        let delay = backoff_delay(pending.attempt);
-        warn!(
-            "Reminder for {} not yet fully delivered, retrying in {}s (attempt {})",
-            pending.date,
-            delay.as_secs(),
-            pending.attempt
-        );
-        persisted.pending_reminder = Some(pending);
-        Resolved::NotYet(date)
-    };
-    save_persisted_state(&state.reminder_state_path, &persisted).await;
-    resolved
-}
-
-/// What [`resolve_pending_reminder`] did, for the status file (the scheduler does not
-/// depend on it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Resolved {
-    /// No reminder waiting: nothing to do this round.
-    NothingPending,
-    /// The reminder reached every room.
-    Delivered,
-    /// Some rooms still miss the reminder for this date; retried.
-    NotYet(NaiveDate),
-    /// The reminder for this date was dropped unsent (too late to be useful).
-    Expired(NaiveDate),
-}
-
-impl Resolved {
-    pub(crate) fn report(self, alive: &Alive) {
-        match self {
-            Resolved::NothingPending => alive.idle(),
-            Resolved::Delivered => alive.ok(),
-            Resolved::NotYet(date) => {
-                alive.failed(format!("reminder for {date} not delivered everywhere yet"))
-            }
-            Resolved::Expired(date) => alive.gave_up(format!("reminder for {date} expired unsent")),
-        }
-    }
-}
-
 /// Remember where the reminder for `date` was posted, so ✅ reactions on it
 /// can be matched (also after a restart) and the message edited.
 pub(crate) fn record_posted(
@@ -315,161 +117,255 @@ pub(crate) fn record_posted_at(
     posted.event_ids.extend(delivered);
 }
 
-/// If a new reminder is due, fetch the schedule and persist it as pending
-/// *before* attempting any send, so a crash right after this still leaves a
-/// recoverable record on restart. `resolve_pending_reminder` does the actual
-/// sending, whether called right after this or on a later retry/restart.
-pub(crate) async fn maybe_start_reminder(
-    state: &BotState,
-    target_time: NaiveTime,
-    now: DateTime<Tz>,
-) {
-    let (last_checked_date, last_sent_date, has_pending) = {
-        let persisted = state.persisted.lock().await;
-        (
-            persisted.last_checked_date,
-            persisted.last_sent_date,
-            persisted.pending_reminder.is_some(),
-        )
-    };
-    let decision = should_start_new_reminder(
-        now.date_naive(),
-        now.time(),
-        target_time,
-        last_sent_date,
-        has_pending,
-    );
-    info!(
-        now = %now.to_rfc3339(),
-        timezone = %reminder_tz(),
-        reminder_time = %target_time.format("%H:%M"),
-        last_checked = ?last_checked_date,
-        last_sent = ?last_sent_date,
-        pending = has_pending,
-        target_date = ?decision,
-        "Reminder scheduler tick"
-    );
-    let Some(target_date) = decision else {
-        return;
-    };
+// ── The scheduler ───────────────────────────────────────────────────────────
 
+/// The reminder's job, its delivery and the follow-up, one round at a time.
+pub(crate) struct Scheduler {
+    state: BotState,
+    reminder: Runner,
+    deliveries: Deliveries,
+    followup: Once,
+}
+
+impl Scheduler {
+    #[cfg(test)]
+    pub(crate) fn new(state: BotState) -> Self {
+        Self::build(state, None)
+    }
+
+    fn build(state: BotState, alive: Option<&Alive>) -> Self {
+        let settings = state.settings.clone();
+        // From the reminder time until that day ends, as before: a restart late in the
+        // evening still sends it, one after midnight does not (it would say "tomorrow").
+        let job = Job::new(
+            "reminder",
+            zone(),
+            Delivery::AtLeastOnce,
+            Duration::ZERO,
+            move || Some(reminder_rule(settings.get().reminder_time)),
+        )
+        .until_day_end()
+        .max_sleep(ROUND);
+        let mut reminder = Runner::new(job);
+        let mut deliveries = Deliveries::new("reminder");
+        if let Some(alive) = alive {
+            reminder = reminder.report_to(alive.clone());
+            deliveries = deliveries.report_to(alive.clone());
+        }
+        Self {
+            state,
+            reminder,
+            deliveries,
+            // However late, as before: only due before 06:00 on the collection day.
+            followup: Once::new("follow-up", Duration::MAX),
+        }
+    }
+}
+
+impl Rounds for Scheduler {
+    async fn round(&mut self, now: DateTime<chrono::Utc>) -> Option<DateTime<chrono::Utc>> {
+        let state = &self.state;
+        // First decide (and keep) the reminder, then deliver it in the same round.
+        let mut decide = |slot: Slot| decide_reminder(state, slot, now);
+        let decided = self.reminder.round(&Sent(state), now, &mut decide).await;
+        let delivering = self.deliveries.round(&Delivering(state), now).await;
+        let mut follow_up = |_: (NaiveDate, DateTime<chrono::Utc>)| send_followup(state, now);
+        let followup = self
+            .followup
+            .round(&FollowUp(state), now, &mut follow_up)
+            .await;
+        schedule::earliest([decided, delivering, followup])
+    }
+}
+
+/// The reminder's slot on its day: the next day's pickups, kept as pending before any send.
+async fn decide_reminder(state: &BotState, slot: Slot, now: DateTime<chrono::Utc>) -> Outcome {
+    let target_date = slot.local.date() + chrono::Duration::days(1);
+    if let Some(pending) = &state.persisted.lock().await.pending_reminder {
+        // an older one still on its way (it expires at the latest when its day begins)
+        info!(
+            "Reminder for {target_date} waits for the one for {}",
+            pending.date
+        );
+        return Outcome::NothingYet(ROUND);
+    }
     let pickups = fetch_all_pickups(state).await;
     let day_pickups = pickups_for_date(&pickups, target_date);
 
     let mut persisted = state.persisted.lock().await;
     persisted.last_checked_date = Some(target_date);
-    if day_pickups.is_empty() {
+    let outcome = if day_pickups.is_empty() {
+        // A schedule that is behind must not keep a later pickup from its reminder: looked at
+        // again until the day ends.
         info!("No pickups on {target_date}, skipping reminder.");
+        Outcome::NothingYet(ROUND)
     } else {
         info!(
             "Reminder due for {target_date}: {} pickup(s)",
             day_pickups.len()
         );
-        persisted.pending_reminder = Some(PendingReminder {
-            date: target_date,
-            pickups: day_pickups,
-            sent_room_ids: HashSet::new(),
-            attempt: 0,
-            created_at: now.to_utc(),
-        });
-    }
+        persisted.pending_reminder = Some(Pending::new(
+            Reminder {
+                date: target_date,
+                pickups: day_pickups,
+            },
+            now,
+        ));
+        Outcome::Done
+    };
     save_persisted_state(&state.reminder_state_path, &persisted).await;
+    outcome
 }
 
-/// `alive` ticks at the start of every round (sleeps are at most 15 minutes).
+/// The reminder's ledger: a slot (the evening before a collection day) is handled when that
+/// day's reminder is pending, sent everywhere, or given up as too late.
+struct Sent<'a>(&'a BotState);
+
+impl Ledger for Sent<'_> {
+    async fn is_done(&self, _entry: &str, slot: &Slot) -> anyhow::Result<bool> {
+        let target = Some(slot.local.date() + chrono::Duration::days(1));
+        let persisted = self.0.persisted.lock().await;
+        Ok(persisted.last_sent_date == target
+            || persisted.last_expired_date == target
+            || persisted.pending_reminder.as_ref().map(|p| p.date) == target)
+    }
+
+    async fn mark_done(&self, _entry: &str, _slot: &Slot) -> anyhow::Result<()> {
+        // the pending reminder in the state file is the record
+        Ok(())
+    }
+}
+
+/// The pending reminder as the schedule delivers it.
+struct Delivering<'a>(&'a BotState);
+
+impl Deliver for Delivering<'_> {
+    type Item = Reminder;
+
+    async fn pending(&self) -> Option<PendingReminder> {
+        self.0.persisted.lock().await.pending_reminder.clone()
+    }
+
+    fn rooms(&self) -> Vec<OwnedRoomId> {
+        self.0
+            .bot
+            .broadcast_rooms()
+            .iter()
+            .map(|room| room.room_id().to_owned())
+            .collect()
+    }
+
+    fn expired(&self, pending: &PendingReminder, now: DateTime<chrono::Utc>) -> bool {
+        is_pending_expired(
+            pending,
+            now.with_timezone(&reminder_tz()),
+            self.0.max_lateness(),
+        )
+    }
+
+    async fn send(
+        &self,
+        pending: &PendingReminder,
+        room_id: &RoomId,
+        now: DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let room = self
+            .0
+            .bot
+            .client
+            .get_room(room_id)
+            .ok_or_else(|| anyhow!("not in the room"))?;
+        let (plain, html) =
+            build_reminder(&pending.pickups, pending.date, &self.0.waste_colors, None);
+        let transaction_id = reminder_transaction_id(pending, room_id.as_str());
+        let event_id = deliver_reminder_to_room(&room, &plain, &html, Some(transaction_id)).await?;
+        info!(
+            "Reminder delivered: room={room_id} date={} event_id={event_id}",
+            pending.date
+        );
+        // Recorded right away so an immediate ✅ is already matched.
+        record_posted_at(
+            &mut *self.0.persisted.lock().await,
+            &pending.pickups,
+            pending.date,
+            vec![(room_id.to_string(), event_id.to_string())],
+            now,
+        );
+        Ok(())
+    }
+
+    async fn settle(&self, pending: PendingReminder, settled: Settled) {
+        let mut persisted = self.0.persisted.lock().await;
+        match settled {
+            Settled::Waiting => persisted.pending_reminder = Some(pending),
+            Settled::Delivered => {
+                persisted.last_sent_date = Some(pending.date);
+                persisted.pending_reminder = None;
+            }
+            Settled::Expired => {
+                persisted.pending_reminder = None;
+                persisted.last_expired_date = Some(pending.date);
+            }
+        }
+        save_persisted_state(&self.0.reminder_state_path, &persisted).await;
+    }
+
+    fn describe(&self, pending: &PendingReminder) -> String {
+        format!("reminder for {}", pending.date)
+    }
+}
+
+/// The follow-up as a one-time slot: due once while nobody confirmed (see
+/// [`followup_due_at`]), marked as sent before it is sent.
+struct FollowUp<'a>(&'a BotState);
+
+impl Book for FollowUp<'_> {
+    /// The reminder's date and when its follow-up is due.
+    type Entry = (NaiveDate, DateTime<chrono::Utc>);
+
+    async fn entries(&self) -> Vec<Self::Entry> {
+        let Some(after) = self.0.followup_after() else {
+            return Vec::new();
+        };
+        let persisted = self.0.persisted.lock().await;
+        persisted
+            .posted
+            .as_ref()
+            .and_then(|posted| Some((posted.date, followup_due_at(posted, after)?)))
+            .into_iter()
+            .collect()
+    }
+
+    fn at(&self, entry: &Self::Entry) -> Option<DateTime<chrono::Utc>> {
+        Some(entry.1)
+    }
+
+    async fn take(&self, entry: &Self::Entry, now: DateTime<chrono::Utc>) -> anyhow::Result<()> {
+        let mut persisted = self.0.persisted.lock().await;
+        let posted = persisted
+            .posted
+            .as_mut()
+            .filter(|p| p.date == entry.0 && !p.followup_sent && p.confirmations.is_empty())
+            .ok_or_else(|| anyhow!("the follow-up is no longer due"))?;
+        // Marked before sending: one follow-up at most, even if a send fails.
+        posted.followup_sent = true;
+        posted.followup_at = Some(now);
+        save_persisted_state(&self.0.reminder_state_path, &persisted).await;
+        Ok(())
+    }
+}
+
+/// The scheduler for the rest of the bot's life: a round at each slot, retry and follow-up,
+/// at least every 15 minutes, and at once when a setting changes.
 pub(crate) async fn run_scheduler(state: BotState, alive: Alive) {
-    let target_time = state.reminder_time();
-    let now = reminder_now();
-    let next = next_reminder_datetime(now, target_time);
     info!(
         timezone = %reminder_tz(),
-        reminder_time = %target_time.format("%H:%M"),
-        now = %now.to_rfc3339(),
-        next = %next.to_rfc3339(),
+        reminder_time = %state.settings.get().reminder_time,
         "Reminder scheduler started"
     );
-    // Rounds are at most 15 minutes apart, and every round that finds nothing to deliver is
-    // a healthy one: an hour without one means the reminders are stuck.
-    alive.expect_every(Duration::from_secs(60 * 60));
-    loop {
-        alive.tick();
-        let sleep_dur = scheduler_round(&state, reminder_now(), Some(&alive)).await;
-        sleep(sleep_dur).await;
-    }
-}
-
-/// One round of the scheduler at `now`; how long to sleep after it.
-pub(crate) async fn scheduler_round(
-    state: &BotState,
-    now: DateTime<Tz>,
-    alive: Option<&Alive>,
-) -> Duration {
-    // Order matters: create today's pending reminder first (if due), then
-    // attempt delivery in the same tick. A freshly-created reminder
-    // doesn't wait for the next tick just to make its first send attempt.
-    // Re-read each tick: admins can change the time at runtime.
-    let target_time = state.reminder_time();
-    maybe_start_reminder(state, target_time, now).await;
-    let resolved = resolve_pending_reminder(state, now).await;
-    maybe_send_followup(state, now).await;
-    if let Some(alive) = alive {
-        resolved.report(alive);
-    }
-
-    let (pending_attempt, pending_since) = {
-        let persisted = state.persisted.lock().await;
-        let pending = persisted.pending_reminder.as_ref();
-        (pending.map(|p| p.attempt), pending.map(|p| p.created_at))
-    };
-    // Due: the reminder still being delivered, or the next one.
-    let due = pending_since.unwrap_or_else(|| next_reminder_datetime(now, target_time).to_utc());
-    if let Some(alive) = alive {
-        alive.next_due(Some(due.into()));
-    }
-    let sleep_dur = match pending_attempt {
-        Some(attempt) => backoff_delay(attempt),
-        None => {
-            let target_dt = next_reminder_datetime(now, target_time).to_utc();
-            let followup_dt = {
-                let persisted = state.persisted.lock().await;
-                persisted
-                    .posted
-                    .as_ref()
-                    .zip(state.followup_after())
-                    .and_then(|(posted, after)| followup_due_at(posted, after))
-            };
-            let wake = followup_dt.map_or(target_dt, |f| f.min(target_dt));
-            Duration::from_secs((wake - now.to_utc()).num_seconds().max(1) as u64)
-                .min(Duration::from_secs(15 * 60))
-        }
-    };
-    let next_wake =
-        now + chrono::Duration::seconds(sleep_dur.as_secs().min(i64::MAX as u64) as i64);
-    info!(
-        next = %next_wake.to_rfc3339(),
-        "Scheduler sleeping {}s (pending={})",
-        sleep_dur.as_secs(),
-        pending_attempt.is_some()
-    );
-    sleep_dur
-}
-
-/// The reminder scheduler: one round at a time of one's choice.
-#[cfg(test)]
-pub(crate) struct Scheduler {
-    state: BotState,
-}
-
-#[cfg(test)]
-impl Scheduler {
-    pub(crate) fn new(state: BotState) -> Self {
-        Self { state }
-    }
-
-    /// One round at `now`.
-    pub(crate) async fn round(&mut self, now: DateTime<chrono::Utc>) {
-        scheduler_round(&self.state, now.with_timezone(&reminder_tz()), None).await;
-    }
+    let changes = state.settings.store().subscribe();
+    let scheduler = Scheduler::build(state, Some(&alive));
+    schedule::drive(scheduler, Some(alive), ROUND, Some(changes)).await
 }
 
 /// One-shot `--test` path: send the next upcoming reminder immediately and

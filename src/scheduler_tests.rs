@@ -6,7 +6,7 @@
 //! real clock.
 
 use chrono::{NaiveDate, TimeZone};
-use mxbot_common::matrix_sdk::ruma::TransactionId;
+use mxbot_common::{matrix_sdk::ruma::TransactionId, schedule::Rounds};
 use serde_json::{json, Value};
 
 use super::*;
@@ -258,4 +258,35 @@ async fn nobody_confirmed_two_hours_on_gets_one_follow_up_as_a_reply() {
         .round(eve(21, 0))
         .await;
     assert_eq!(replies(garbage.server.sent().await).len(), 2);
+}
+
+#[tokio::test]
+async fn a_reminder_given_up_as_too_late_is_not_started_again_that_evening() {
+    // Given up after an hour: one room still misses it at 19:01.
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_checked_date": day().to_string(),
+            "pending_reminder": {
+                "date": day().to_string(),
+                "pickups": [{"date": day().to_string(), "label": "Bio"}],
+                "sent_room_ids": [HOUSE],
+                "attempt": 9,
+                "created_at": eve(18, 0).to_rfc3339(),
+            },
+        }),
+        60,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(eve(19, 1)).await;
+    assert_eq!(file(&garbage)["last_expired_date"], day().to_string());
+    // Later that evening, and after a restart: still nothing.
+    scheduler.round(eve(19, 16)).await;
+    restart(&garbage).await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(21, 0))
+        .await;
+    assert!(reminders(&garbage).await.is_empty());
+    assert_eq!(file(&garbage)["pending_reminder"], Value::Null);
 }

@@ -8,31 +8,6 @@ use super::*;
 // used for the Matrix session/crypto store, so it's already durable). Written
 // atomically (tmp file + rename) so a kill mid-write can't corrupt it.
 
-/// A reminder that has been decided (pickups + date) but may not yet be fully
-/// delivered to every joined room. Persisted as soon as it's created (before
-/// any send is attempted) so a crash between "decided" and "delivered" is
-/// recovered on restart instead of silently losing the reminder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PendingReminder {
-    pub(crate) date: NaiveDate,
-    pub(crate) pickups: Vec<Pickup>,
-    /// Room IDs (as strings) that have already received this reminder:
-    /// checked before every send attempt so retries and restarts never
-    /// duplicate a delivery.
-    #[serde(default)]
-    pub(crate) sent_room_ids: HashSet<String>,
-    #[serde(default)]
-    pub(crate) attempt: u32,
-    /// When this reminder became due. Compared against `max_lateness` on
-    /// every delivery attempt so a very old, still-unsent reminder is
-    /// eventually given up on instead of retried forever. Defaults to "now"
-    /// when missing (a state file written before this field existed), which
-    /// gives a state-file upgrade a fresh grace period rather than expiring
-    /// an in-flight reminder immediately.
-    #[serde(default = "reminder_now_utc")]
-    pub(crate) created_at: DateTime<chrono::Utc>,
-}
-
 /// The most recent reminder that reached at least one room: where it was
 /// posted and who confirmed it. Persisted so ✅ taps keep working (and the
 /// follow-up stays suppressed) across restarts.
@@ -226,11 +201,6 @@ pub(crate) struct ReminderSettings {
 }
 
 impl BotState {
-    pub(crate) fn reminder_time(&self) -> NaiveTime {
-        let t = self.settings.get().reminder_time;
-        NaiveTime::from_hms_opt(t.hour, t.minute, 0).expect("TimeOfDay is validated")
-    }
-
     pub(crate) fn max_lateness(&self) -> chrono::Duration {
         chrono::Duration::minutes(self.settings.get().max_lateness_minutes as i64)
     }

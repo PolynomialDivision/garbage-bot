@@ -29,10 +29,10 @@ use std::{
 };
 
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use futures_util::FutureExt;
 use mxbot_common::{
+    clock::{Tz, Zone},
     command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
     dispatch::{Call, Command, Event, InboundBuilder, Reaction, Redaction},
@@ -57,32 +57,18 @@ use tokio::{fs, sync::Mutex, time::sleep};
 use tracing::{error, info, warn};
 use url::Url;
 
-/// The timezone without `[reminder] timezone` and `TZ`: the BSR's collection
-/// dates are Berlin's.
-const DEFAULT_REMINDER_TZ: Tz = chrono_tz::Europe::Berlin;
+/// The timezone of collection dates and reminder wall-clock times, set once at startup:
+/// `[reminder] timezone`, else `TZ`, else Europe/Berlin (`Zone::or_env`). Never
+/// `chrono::Local`: containers frequently retain an UTC `/etc/localtime` even when `TZ` is set.
+static REMINDER_ZONE: std::sync::OnceLock<Zone> = std::sync::OnceLock::new();
 
-/// The timezone of collection dates and reminder wall-clock times, set once
-/// at startup (see [`reminder_timezone`]). Never `chrono::Local`: containers
-/// frequently retain an UTC `/etc/localtime` even when `TZ` is set.
-static REMINDER_TZ: std::sync::OnceLock<Tz> = std::sync::OnceLock::new();
-
-fn reminder_tz() -> Tz {
-    REMINDER_TZ.get().copied().unwrap_or(DEFAULT_REMINDER_TZ)
+/// [`REMINDER_ZONE`]; Europe/Berlin before it is set (tests).
+fn zone() -> Zone {
+    REMINDER_ZONE.get().copied().unwrap_or(Zone::DEFAULT)
 }
 
-/// `[reminder] timezone`, else the `TZ` environment variable (an IANA name,
-/// as compose sets it), else Europe/Berlin. A name that is not a known zone
-/// is an error, never a silent fallback.
-fn reminder_timezone(configured: Option<Tz>, tz_env: Option<&str>) -> Result<Tz> {
-    if let Some(tz) = configured {
-        return Ok(tz);
-    }
-    match tz_env.map(|v| v.trim().trim_start_matches(':')) {
-        None | Some("") => Ok(DEFAULT_REMINDER_TZ),
-        Some(name) => name.parse().map_err(|_| {
-            anyhow!("TZ={name:?} is not an IANA timezone; set [reminder] timezone instead")
-        }),
-    }
+fn reminder_tz() -> Tz {
+    zone().tz()
 }
 
 fn reminder_now() -> DateTime<Tz> {
@@ -138,11 +124,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    let tz = reminder_timezone(
-        config.reminder.timezone,
-        std::env::var("TZ").ok().as_deref(),
-    )?;
-    REMINDER_TZ
+    let tz = Zone::or_env(config.reminder.timezone)?;
+    REMINDER_ZONE
         .set(tz)
         .expect("the reminder timezone is set once");
     info!("Reminder timezone: {tz}");

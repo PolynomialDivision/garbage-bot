@@ -11,27 +11,6 @@ fn reminder_clock_is_explicitly_berlin_not_container_localtime() {
     assert_eq!(reminder_now().timezone(), chrono_tz::Europe::Berlin);
 }
 
-#[test]
-fn reminder_timezone_from_config_then_tz_then_berlin() {
-    use chrono_tz::{America::New_York, Europe::Berlin, Europe::Vienna};
-    assert_eq!(
-        reminder_timezone(Some(Vienna), Some("UTC")).unwrap(),
-        Vienna
-    );
-    assert_eq!(
-        reminder_timezone(None, Some("America/New_York")).unwrap(),
-        New_York
-    );
-    assert_eq!(
-        reminder_timezone(None, Some(":Europe/Vienna")).unwrap(),
-        Vienna
-    );
-    assert_eq!(reminder_timezone(None, Some("")).unwrap(), Berlin);
-    assert_eq!(reminder_timezone(None, None).unwrap(), Berlin);
-    // A TZ chrono-tz does not know is an error, not a silent Berlin.
-    assert!(reminder_timezone(None, Some("CET-1CEST")).is_err());
-}
-
 /// house-infra's rendered config (build/rendered/…/garbage-bot.config.toml,
 /// credentials, address and IDs replaced).
 const HOUSE_INFRA_CONFIG: &str = include_str!("../tests/fixtures/house-infra.config.toml");
@@ -59,7 +38,7 @@ fn reminder_timezone_key_is_checked_at_load() {
     };
     assert_eq!(
         with("Europe/Vienna").unwrap().reminder.timezone,
-        Some(chrono_tz::Europe::Vienna)
+        Some(Zone(chrono_tz::Europe::Vienna))
     );
     assert!(with("Europe/Viena").is_err());
 }
@@ -599,171 +578,38 @@ fn pickups_for_date_filters_exact_match_only() {
 // DST-transition days, because it silently assumes every day is 24h.
 
 #[test]
-fn next_reminder_datetime_same_day_before_target() {
+fn the_reminder_keeps_its_wall_clock_time_on_both_dst_days() {
+    use chrono::TimeZone;
     use chrono_tz::Europe::Berlin;
-    // 2026-07-20 is a normal summer (CEST) day, no DST transition.
-    let now = Berlin.with_ymd_and_hms(2026, 7, 20, 10, 0, 0).unwrap();
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let next = next_reminder_datetime(now, target);
-    assert_eq!(
-        next,
-        Berlin.with_ymd_and_hms(2026, 7, 20, 20, 0, 0).unwrap()
-    );
-}
-
-#[test]
-fn next_reminder_datetime_rolls_to_tomorrow_after_target() {
-    use chrono_tz::Europe::Berlin;
-    let now = Berlin.with_ymd_and_hms(2026, 7, 20, 20, 0, 1).unwrap();
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let next = next_reminder_datetime(now, target);
-    assert_eq!(
-        next,
-        Berlin.with_ymd_and_hms(2026, 7, 21, 20, 0, 0).unwrap()
-    );
-}
-
-#[test]
-fn next_reminder_datetime_correct_across_spring_forward() {
-    use chrono_tz::Europe::Berlin;
-    // Europe/Berlin springs forward 2026-03-29 02:00 CET -> 03:00 CEST.
-    // A naive-subtraction implementation would compute one hour too many
-    // (treating the 23-hour day as 24h), firing the reminder an hour late.
-    let now = Berlin.with_ymd_and_hms(2026, 3, 28, 20, 0, 0).unwrap();
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let next = next_reminder_datetime(now, target);
-    let expected = Berlin.with_ymd_and_hms(2026, 3, 29, 20, 0, 0).unwrap();
-    assert_eq!(next, expected);
-    assert_eq!((next - now).num_minutes(), 23 * 60); // 23h day, not 24h
-}
-
-#[test]
-fn next_reminder_datetime_correct_across_fall_back() {
-    use chrono_tz::Europe::Berlin;
-    // Europe/Berlin falls back 2026-10-25 03:00 CEST -> 02:00 CET (25h day).
-    let now = Berlin.with_ymd_and_hms(2026, 10, 24, 20, 0, 0).unwrap();
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let next = next_reminder_datetime(now, target);
-    let expected = Berlin.with_ymd_and_hms(2026, 10, 25, 20, 0, 0).unwrap();
-    assert_eq!(next, expected);
-    assert_eq!((next - now).num_minutes(), 25 * 60); // 25h day, not 24h
-}
-
-#[test]
-fn resolve_local_picks_earlier_occurrence_in_fall_back_overlap() {
-    use chrono::Offset;
-    use chrono_tz::Europe::Berlin;
-    // 02:30 on 2026-10-25 happens twice (CEST then CET); must resolve to
-    // the first occurrence so a reminder due in that window fires ASAP.
-    let naive = NaiveDate::from_ymd_opt(2026, 10, 25)
+    let rule = reminder_rule(TimeOfDay::new(20, 0));
+    // Spring forward 2026-03-29: a 23-hour day between the two 20:00s.
+    let now = Berlin
+        .with_ymd_and_hms(2026, 3, 28, 20, 0, 0)
         .unwrap()
-        .and_hms_opt(2, 30, 0)
-        .unwrap();
-    let resolved = resolve_local(&Berlin, naive);
-    assert_eq!(resolved.naive_local(), naive);
-    assert_eq!(resolved.offset().fix().local_minus_utc(), 2 * 3600); // still CEST
-}
-
-#[test]
-fn resolve_local_nudges_forward_through_spring_forward_gap() {
-    use chrono_tz::Europe::Berlin;
-    // 02:30 on 2026-03-29 never happens (clocks jump 02:00 -> 03:00).
-    let naive = NaiveDate::from_ymd_opt(2026, 3, 29)
+        .to_utc();
+    let next = rule.next(zone(), now).unwrap();
+    assert_eq!(
+        next.at,
+        Berlin
+            .with_ymd_and_hms(2026, 3, 29, 20, 0, 0)
+            .unwrap()
+            .to_utc()
+    );
+    assert_eq!((next.at - now).num_minutes(), 23 * 60);
+    // Fall back 2026-10-25: a 25-hour day.
+    let now = Berlin
+        .with_ymd_and_hms(2026, 10, 24, 20, 0, 0)
         .unwrap()
-        .and_hms_opt(2, 30, 0)
-        .unwrap();
-    let resolved = resolve_local(&Berlin, naive);
-    // Must resolve to *something* after the gap, not panic or go backwards.
-    assert!(resolved.naive_local() >= naive);
-    assert_eq!(resolved.naive_local().date(), naive.date());
-}
-
-// ── Reminder scheduling: backoff and due-check ────────────────────────────
-
-#[test]
-fn backoff_delay_is_bounded_exponential() {
-    assert_eq!(backoff_delay(0), Duration::from_secs(5));
-    assert_eq!(backoff_delay(1), Duration::from_secs(10));
-    assert_eq!(backoff_delay(2), Duration::from_secs(20));
-    assert_eq!(backoff_delay(10), Duration::from_secs(300)); // capped, never gives up
-}
-
-#[test]
-fn should_not_start_before_target_time() {
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let now_time = NaiveTime::from_hms_opt(19, 59, 59).unwrap();
+        .to_utc();
+    let next = rule.next(zone(), now).unwrap();
     assert_eq!(
-        should_start_new_reminder(today(), now_time, target, None, false),
-        None
+        next.at,
+        Berlin
+            .with_ymd_and_hms(2026, 10, 25, 20, 0, 0)
+            .unwrap()
+            .to_utc()
     );
-}
-
-#[test]
-fn should_start_exactly_at_target_time_for_tomorrow() {
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let result = should_start_new_reminder(today(), target, target, None, false);
-    assert_eq!(result, Some(today() + chrono::Duration::days(1)));
-}
-
-#[test]
-fn restart_before_reminder_time_waits_without_creating_pending_reminder() {
-    let target = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
-    let before = NaiveTime::from_hms_opt(17, 30, 0).unwrap();
-    assert_eq!(
-        should_start_new_reminder(today(), before, target, None, false),
-        None
-    );
-}
-
-#[test]
-fn restart_late_on_previous_day_creates_missing_tomorrow_reminder() {
-    let target = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
-    let late = NaiveTime::from_hms_opt(22, 0, 0).unwrap();
-    assert_eq!(
-        should_start_new_reminder(today(), late, target, None, false),
-        Some(today() + chrono::Duration::days(1))
-    );
-}
-
-#[test]
-fn checked_but_unsent_reminder_is_reconciled_after_restart() {
-    // `last_checked_date` deliberately is not an input: a transient empty
-    // schedule result must never suppress a later successful reconciliation.
-    let target = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
-    let late = NaiveTime::from_hms_opt(22, 0, 0).unwrap();
-    assert_eq!(
-        should_start_new_reminder(today(), late, target, None, false),
-        Some(today() + chrono::Duration::days(1))
-    );
-}
-
-#[test]
-fn should_not_start_a_second_pending_reminder() {
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    assert_eq!(
-        should_start_new_reminder(today(), target, target, None, true),
-        None
-    );
-}
-
-#[test]
-fn should_not_restart_a_reminder_already_delivered_today() {
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let tomorrow = today() + chrono::Duration::days(1);
-    assert_eq!(
-        should_start_new_reminder(today(), target, target, Some(tomorrow), false),
-        None
-    );
-}
-
-#[test]
-fn should_start_again_once_the_date_rolls_over() {
-    // Yesterday's delivery must not suppress today's different target date.
-    let target = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
-    let stale_checked_date = today(); // was "tomorrow" relative to yesterday
-    let result =
-        should_start_new_reminder(today(), target, target, Some(stale_checked_date), false);
-    assert_eq!(result, Some(today() + chrono::Duration::days(1)));
+    assert_eq!((next.at - now).num_minutes(), 25 * 60);
 }
 
 // ── Reminder delivery: duplicate prevention across rooms/restarts ────────
@@ -773,27 +619,15 @@ fn pending(sent: &[&str], attempt: u32) -> PendingReminder {
 }
 
 fn pending_at(sent: &[&str], attempt: u32, created_at: DateTime<chrono::Utc>) -> PendingReminder {
-    PendingReminder {
-        date: today() + chrono::Duration::days(1),
-        pickups: vec![pickup(1, "Organic")],
+    mxbot_common::schedule::Pending {
+        item: Reminder {
+            date: today() + chrono::Duration::days(1),
+            pickups: vec![pickup(1, "Organic")],
+        },
         sent_room_ids: sent.iter().map(|s| s.to_string()).collect(),
         attempt,
         created_at,
     }
-}
-
-#[test]
-fn rooms_pending_delivery_excludes_already_sent_rooms() {
-    let p = pending(&["!a:x"], 0);
-    let joined = vec!["!a:x".to_owned(), "!b:x".to_owned()];
-    assert_eq!(rooms_pending_delivery(&p, &joined), vec!["!b:x".to_owned()]);
-}
-
-#[test]
-fn rooms_pending_delivery_empty_once_all_rooms_sent() {
-    let p = pending(&["!a:x", "!b:x"], 2);
-    let joined = vec!["!a:x".to_owned(), "!b:x".to_owned()];
-    assert!(rooms_pending_delivery(&p, &joined).is_empty());
 }
 
 #[test]
@@ -807,29 +641,6 @@ fn reminder_transaction_id_is_stable_per_date_pickups_and_room() {
         reminder_transaction_id(&p, "!room:example.org"),
         reminder_transaction_id(&p, "!other:example.org")
     );
-}
-
-#[test]
-fn is_fully_delivered_true_only_when_every_joined_room_has_it() {
-    let joined = vec!["!a:x".to_owned(), "!b:x".to_owned()];
-    assert!(!is_fully_delivered(&pending(&["!a:x"], 1), &joined));
-    assert!(is_fully_delivered(&pending(&["!a:x", "!b:x"], 1), &joined));
-}
-
-#[test]
-fn is_fully_delivered_false_with_no_joined_rooms() {
-    // Not "vacuously delivered". There must be an actual room that got it.
-    assert!(!is_fully_delivered(&pending(&[], 0), &[]));
-}
-
-#[test]
-fn is_fully_delivered_survives_restart_via_persisted_sent_room_ids() {
-    // Simulates: room A succeeded before a restart, room B is new/retried
-    // after. sent_room_ids (loaded straight from disk) must remember A.
-    let p = pending(&["!a:x"], 3);
-    let joined = vec!["!a:x".to_owned(), "!b:x".to_owned()];
-    assert_eq!(rooms_pending_delivery(&p, &joined), vec!["!b:x".to_owned()]);
-    assert!(!is_fully_delivered(&p, &joined));
 }
 
 // ── Persisted state: load/save round trip and corruption handling ────────
@@ -1114,8 +925,7 @@ fn posted_at(sent_at: DateTime<chrono::Utc>, date: NaiveDate) -> PostedReminder 
 }
 
 fn berlin(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<chrono::Utc> {
-    DEFAULT_REMINDER_TZ
-        .with_ymd_and_hms(y, m, d, h, min, 0)
+    chrono::TimeZone::with_ymd_and_hms(&chrono_tz::Europe::Berlin, y, m, d, h, min, 0)
         .unwrap()
         .to_utc()
 }
@@ -1196,8 +1006,8 @@ fn no_followup_once_collection_morning_has_started() {
 fn followup_says_this_morning_after_midnight() {
     let date = NaiveDate::from_ymd_opt(2026, 8, 10).unwrap();
     let posted = posted_at(berlin(2026, 8, 9, 23, 0), date);
-    let evening = berlin(2026, 8, 9, 23, 30).with_timezone(&DEFAULT_REMINDER_TZ);
-    let night = berlin(2026, 8, 10, 1, 0).with_timezone(&DEFAULT_REMINDER_TZ);
+    let evening = berlin(2026, 8, 9, 23, 30).with_timezone(&chrono_tz::Europe::Berlin);
+    let night = berlin(2026, 8, 10, 1, 0).with_timezone(&chrono_tz::Europe::Berlin);
 
     assert!(followup_text(&posted, evening)
         .0
@@ -1298,7 +1108,7 @@ fn retracting_the_last_check_withdraws_the_confirmation() {
 fn followup_turns_into_an_all_clear_once_confirmed() {
     let date = NaiveDate::from_ymd_opt(2026, 8, 10).unwrap();
     let mut posted = posted_at(berlin(2026, 8, 9, 20, 0), date);
-    let at = berlin(2026, 8, 9, 22, 0).with_timezone(&DEFAULT_REMINDER_TZ);
+    let at = berlin(2026, 8, 9, 22, 0).with_timezone(&chrono_tz::Europe::Berlin);
     assert!(followup_text(&posted, at).0.starts_with("⏰ @room Nobody"));
 
     add_confirmation(
@@ -1325,34 +1135,6 @@ fn state_written_before_followup_tracking_still_loads() {
 
     assert!(posted.followup_at.is_none());
     assert!(posted.confirmations[0].reaction_ids.is_empty());
-}
-
-#[test]
-fn scheduler_rounds_are_reported_for_the_status_file() {
-    use mxbot_common::supervise::{report, snapshot, Outcome};
-    let alive = report("reminder scheduler under test");
-    Resolved::NothingPending.report(&alive);
-    Resolved::Delivered.report(&alive);
-    Resolved::NotYet(today()).report(&alive);
-    Resolved::Expired(today()).report(&alive);
-    let task = snapshot()
-        .into_iter()
-        .find(|t| t.name == "reminder scheduler under test")
-        .unwrap();
-    assert_eq!(
-        (
-            task.idle_total,
-            task.ok_total,
-            task.failed_total,
-            task.gave_up_total
-        ),
-        (1, 1, 2, 1)
-    );
-    assert_eq!(task.last_outcome, Some(Outcome::GaveUp));
-    assert_eq!(
-        task.last_err_reason.as_deref(),
-        Some("reminder for 2026-07-20 expired unsent")
-    );
 }
 
 // ── What the bot sends ───────────────────────────────────────────────────────
