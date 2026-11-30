@@ -210,9 +210,8 @@ pub(crate) struct BotState {
     /// bind-mounted volume as the Matrix session store so it survives
     /// container restarts/recreation.
     pub(crate) reminder_state_path: PathBuf,
-    /// Serializes edits of the reminder message, so two quick ✅ taps cannot
-    /// leave the older text as the final edit.
-    pub(crate) edit_lock: Arc<Mutex<()>>,
+    /// The reminder and its follow-up, edited in place (in order, from the latest state).
+    pub(crate) live: Live<Reminders>,
     pub(crate) persisted: Arc<Mutex<PersistedState>>,
     pub(crate) bsr_health: Arc<Mutex<SourceHealth>>,
     pub(crate) br_health: Arc<Mutex<SourceHealth>>,

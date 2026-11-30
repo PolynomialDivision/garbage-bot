@@ -35,6 +35,7 @@ use mxbot_common::{
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
     dispatch::{Call, Command, Event, InboundBuilder, Reaction, Redaction},
     format::{html_escape as escape_html, Message, Notify},
+    live::{self, Live},
     matrix_sdk::{
         self,
         ruma::{
@@ -46,7 +47,7 @@ use mxbot_common::{
     reaction, reply,
     send::{self, SendKey},
     settings::Settings,
-    supervise::{supervise_ticking, Alive},
+    supervise::{supervise, supervise_ticking, Alive},
     Bot,
 };
 use serde::{Deserialize, Serialize};
@@ -189,6 +190,18 @@ async fn main() -> Result<()> {
         Some(id)
     });
 
+    let persisted = Arc::new(Mutex::new(persisted));
+    let live = Live::open(
+        "reminder edits",
+        bot.client.clone(),
+        Reminders {
+            persisted: persisted.clone(),
+            waste_colors: config.waste_colors.clone(),
+            path: reminder_state_path.clone(),
+        },
+        store_path.join("live-outbox.json"),
+    )
+    .await?;
     let state = BotState {
         bot: bot.clone(),
         bsr_schedule_id: Arc::new(Mutex::new(schedule_id)),
@@ -199,8 +212,8 @@ async fn main() -> Result<()> {
         settings,
         http: http_client(),
         reminder_state_path,
-        edit_lock: Arc::new(Mutex::new(())),
-        persisted: Arc::new(Mutex::new(persisted)),
+        live: live.clone(),
+        persisted,
         bsr_health: Arc::new(Mutex::new(SourceHealth::default())),
         br_health: Arc::new(Mutex::new(SourceHealth::default())),
     };
@@ -216,6 +229,8 @@ async fn main() -> Result<()> {
     }
 
     inbound(&state).start().await?;
+    // edits that had to wait (the homeserver away): when it is back
+    supervise("reminder edits", live.run());
 
     // Scheduler. Supervised: if it ends, the bot exits and Docker restarts
     // it; a round that hangs makes the container unhealthy. Pauses are at
@@ -248,13 +263,13 @@ async fn main() -> Result<()> {
 /// reminder only, the one message whose ✅ still counts.
 fn inbound(state: &BotState) -> InboundBuilder {
     let (commands, reactions, redactions) = (state.clone(), state.clone(), state.clone());
-    let tracked = state.clone();
+    let live = state.live.clone();
     state
         .bot
         .inbound()
         .recover_reactions(move |room: OwnedRoomId| {
-            let state = tracked.clone();
-            async move { current_reminder(&state, &room).await }
+            let live = live.clone();
+            async move { live.tracked(&room).await }
         })
         .commands(COMMANDS)
         .on_command(move |event: Event, command: Command| {
@@ -270,17 +285,4 @@ fn inbound(state: &BotState) -> InboundBuilder {
         .on_redaction(move |event: Event, redaction: Redaction| {
             handle_redaction(redactions.clone(), event, redaction)
         })
-}
-
-/// The current reminder's event in `room`, if it was posted there: what `handle_reaction` counts
-/// a ✅ on.
-async fn current_reminder(state: &BotState, room: &RoomId) -> Vec<OwnedEventId> {
-    let persisted = state.persisted.lock().await;
-    persisted
-        .posted
-        .as_ref()
-        .and_then(|posted| posted.event_ids.get(room.as_str()))
-        .and_then(|id| OwnedEventId::try_from(id.as_str()).ok())
-        .into_iter()
-        .collect()
 }

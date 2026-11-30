@@ -118,8 +118,10 @@ pub(crate) fn reminder_message(plain: &str, html: &str) -> Message {
     Message::html(plain, html).mention_room()
 }
 
-/// The edit of a reminder or a follow-up (`event_id`) to `plain`/`html`. The original already
-/// mentioned `@room`: the edit does not notify everyone again.
+/// The edit of a reminder or a follow-up (`event_id`) to `plain`/`html`, as the live messages
+/// send it ([`Reminders`]). The original already mentioned `@room`: the edit does not notify
+/// everyone again.
+#[cfg(test)]
 pub(crate) fn reminder_edit(plain: &str, html: &str, event_id: &EventId) -> Message {
     let notify = Notify::OnlyNew {
         before: Default::default(),

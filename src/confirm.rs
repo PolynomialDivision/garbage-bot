@@ -127,54 +127,143 @@ pub(crate) async fn handle_redaction(state: BotState, event: Event, redaction: R
     edit_reminder_messages(&state).await;
 }
 
-/// Rewrite the reminder in every room to show who confirmed. An edit instead
-/// of a new message: the room sees the reminder turn into "✅ Done by Alice"
-/// without another notification.
+/// Rewrite the reminder in every room to show who confirmed, and the follow-up so it no
+/// longer says nobody did. An edit instead of a new message: the room sees the reminder turn
+/// into "✅ Done by Alice" without another notification. The live messages render from the
+/// latest state when the edit goes out, one after the other, and not at all when the text is
+/// what they show already.
 pub(crate) async fn edit_reminder_messages(state: &BotState) {
-    let _serialized = state.edit_lock.lock().await;
-    // Render from the latest state, not the caller's snapshot: a later
-    // confirmation must never be overwritten by an older edit.
-    let Some(posted) = state.persisted.lock().await.posted.clone() else {
+    let Some(date) = state.persisted.lock().await.posted.as_ref().map(|p| p.date) else {
         return;
     };
-    let confirmed_by = posted.confirmed_by();
-    let (plain, html) = build_reminder(
-        &posted.pickups,
-        posted.date,
-        &state.waste_colors,
-        confirmed_by.as_deref(),
-    );
-    for room in state.bot.broadcast_rooms() {
-        let Some(event_id) = posted
-            .event_ids
-            .get(room.room_id().as_str())
-            .and_then(|id| id.parse::<OwnedEventId>().ok())
-        else {
-            continue;
-        };
-        let edit = reminder_edit(&plain, &html, &event_id);
-        if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
-            error!("Failed to update reminder in {}: {e}", room.room_id());
+    for id in [Kind::Reminder.id(date), Kind::Followup.id(date)] {
+        if let Err(e) = state.live.update_everywhere(&id).await {
+            error!("Failed to update the reminder messages: {e:#}");
+        }
+    }
+}
+
+/// A live message of the bot: the reminder of a date, or its follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Reminder,
+    Followup,
+}
+
+impl Kind {
+    /// The name of this message for `date`: `reminder:2026-12-01`, `followup:2026-12-01`.
+    pub(crate) fn id(self, date: NaiveDate) -> String {
+        match self {
+            Kind::Reminder => format!("reminder:{date}"),
+            Kind::Followup => format!("followup:{date}"),
         }
     }
 
-    // The follow-up should not keep saying "nobody has confirmed".
-    let Some(followup_at) = posted.followup_at else {
-        return;
-    };
-    let (plain, html) = followup_text(&posted, followup_at.with_timezone(&reminder_tz()));
-    for room in state.bot.broadcast_rooms() {
-        let Some(event_id) = posted
-            .followup_event_ids
-            .get(room.room_id().as_str())
-            .and_then(|id| id.parse::<OwnedEventId>().ok())
-        else {
-            continue;
+    fn parse(id: &str) -> Option<(Kind, NaiveDate)> {
+        let (kind, date) = id.split_once(':')?;
+        let kind = match kind {
+            "reminder" => Kind::Reminder,
+            "followup" => Kind::Followup,
+            _ => return None,
         };
-        let edit = reminder_edit(&plain, &html, &event_id);
-        if let Err(e) = send::post(&room, &edit, &SendKey::fresh()).await {
-            error!("Failed to update follow-up in {}: {e}", room.room_id());
+        Some((kind, date.parse().ok()?))
+    }
+}
+
+/// The reminder and its follow-up as live messages, from the reminder state (where they are:
+/// `posted.event_ids`, `posted.followup_event_ids`).
+pub(crate) struct Reminders {
+    pub(crate) persisted: Arc<Mutex<PersistedState>>,
+    pub(crate) waste_colors: HashMap<String, String>,
+    pub(crate) path: PathBuf,
+}
+
+impl live::Source for Reminders {
+    async fn shown(&self) -> Vec<live::Shown> {
+        let persisted = self.persisted.lock().await;
+        let Some(posted) = persisted.posted.as_ref() else {
+            return Vec::new();
+        };
+        let mut shown = Vec::new();
+        for (kind, events) in [
+            (Kind::Reminder, &posted.event_ids),
+            (Kind::Followup, &posted.followup_event_ids),
+        ] {
+            for (room, event) in events {
+                let (Ok(room), Ok(event)) = (
+                    OwnedRoomId::try_from(room.as_str()),
+                    OwnedEventId::try_from(event.as_str()),
+                ) else {
+                    continue;
+                };
+                let one = live::Shown::new(kind.id(posted.date), &room, &event);
+                // ✅ counts on the reminder only
+                shown.push(match kind {
+                    Kind::Reminder => one.taps(),
+                    Kind::Followup => one,
+                });
+            }
         }
+        shown
+    }
+
+    async fn render(&self, id: &str, room: &RoomId, purpose: live::Purpose) -> Option<live::View> {
+        let (kind, date) = Kind::parse(id)?;
+        let posted = self.persisted.lock().await.posted.clone()?;
+        if posted.date != date {
+            // an older reminder: the current one replaced it
+            return None;
+        }
+        // the original mentioned @room: an edit does not notify everyone again
+        let quiet = Notify::OnlyNew {
+            before: Default::default(),
+            room: true,
+        };
+        let view = match kind {
+            Kind::Reminder => {
+                let confirmed_by = posted.confirmed_by();
+                let (plain, html) = build_reminder(
+                    &posted.pickups,
+                    posted.date,
+                    &self.waste_colors,
+                    confirmed_by.as_deref(),
+                );
+                live::View::new(reminder_message(&plain, &html)).buttons(&["✅"])
+            }
+            Kind::Followup => {
+                let at = posted.followup_at.unwrap_or_else(reminder_now_utc);
+                let (plain, html) = followup_text(&posted, at.with_timezone(&reminder_tz()));
+                let message = match purpose {
+                    live::Purpose::Edit => Message::html(plain, html).mention_room(),
+                    live::Purpose::Post => {
+                        let reminder = posted.event_ids.get(room.as_str())?;
+                        followup_message(
+                            &plain,
+                            &html,
+                            &OwnedEventId::try_from(reminder.as_str()).ok()?,
+                        )
+                    }
+                };
+                live::View::new(message)
+            }
+        };
+        Some(view.notify(quiet))
+    }
+
+    async fn posted(&self, id: &str, room: &RoomId, event: &EventId) {
+        let Some((kind, date)) = Kind::parse(id) else {
+            return;
+        };
+        let mut persisted = self.persisted.lock().await;
+        let Some(posted) = persisted.posted.as_mut().filter(|p| p.date == date) else {
+            return;
+        };
+        let events = match kind {
+            Kind::Reminder => &mut posted.event_ids,
+            Kind::Followup => &mut posted.followup_event_ids,
+        };
+        events.insert(room.to_string(), event.to_string());
+        save_persisted_state(&self.path, &persisted).await;
     }
 }
 
