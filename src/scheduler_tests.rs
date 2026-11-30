@@ -1,0 +1,261 @@
+//! When the reminder goes out, where, and when not, with `reminder_state.json` as the bot
+//! leaves it: at 18:00 in Berlin for the next day's pickups, into every room, across restarts,
+//! a reminder half delivered, times the bot was down, empty days and the follow-up.
+//!
+//! The collection day is a month ahead of today: the schedule's cache drops past dates by the
+//! real clock.
+
+use chrono::{NaiveDate, TimeZone};
+use mxbot_common::matrix_sdk::ruma::TransactionId;
+use serde_json::{json, Value};
+
+use super::*;
+use crate::inbound_tests::{start, Garbage, ELSEWHERE, HOUSE};
+
+/// The collection day of these tests.
+fn day() -> NaiveDate {
+    reminder_now().date_naive() + chrono::Duration::days(30)
+}
+
+/// `hour:minute` in Berlin on `date`, as an instant.
+fn at(date: NaiveDate, hour: u32, minute: u32) -> DateTime<chrono::Utc> {
+    chrono_tz::Europe::Berlin
+        .from_local_datetime(&date.and_hms_opt(hour, minute, 0).unwrap())
+        .earliest()
+        .unwrap()
+        .to_utc()
+}
+
+/// The evening before the collection day.
+fn eve(hour: u32, minute: u32) -> DateTime<chrono::Utc> {
+    at(day() - chrono::Duration::days(1), hour, minute)
+}
+
+/// The bot with `file` as its reminder_state.json (read as `main` reads it), the reminder at
+/// 18:00, a follow-up two hours later, given up after `lateness` minutes.
+async fn with_state(file: Value, lateness: u32) -> Garbage {
+    let store = std::env::temp_dir().join(format!("garbage-schedule-{}", TransactionId::new()));
+    std::fs::create_dir_all(&store).unwrap();
+    let path = store.join("reminder_state.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    let persisted = load_persisted_state(&path).await;
+    let garbage = start(store, persisted, |inbound| inbound).await;
+    let settings = garbage.state.settings.store();
+    settings.set("reminder_time", "18:00").await.unwrap();
+    settings.set("followup_minutes", "120").await.unwrap();
+    settings
+        .set("max_lateness_minutes", &lateness.to_string())
+        .await
+        .unwrap();
+    garbage
+}
+
+/// A restart: the state as the file has it.
+async fn restart(garbage: &Garbage) {
+    *garbage.state.persisted.lock().await =
+        load_persisted_state(&garbage.state.reminder_state_path).await;
+}
+
+/// The state file as JSON.
+fn file(garbage: &Garbage) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(&garbage.state.reminder_state_path).unwrap())
+        .unwrap()
+}
+
+/// What the bot posted, as (room, first line), in order.
+async fn posted(garbage: &Garbage) -> Vec<(String, String)> {
+    garbage
+        .server
+        .sent()
+        .await
+        .into_iter()
+        .filter(|sent| sent.rel_type().is_none())
+        .map(|sent| (sent.room.to_string(), sent.first_line().to_owned()))
+        .collect()
+}
+
+/// The reminders posted, by room.
+async fn reminders(garbage: &Garbage) -> Vec<String> {
+    let mut rooms: Vec<_> = posted(garbage)
+        .await
+        .into_iter()
+        .filter(|(_, line)| line.contains("tomorrow"))
+        .map(|(room, _)| room)
+        .collect();
+    rooms.sort();
+    rooms
+}
+
+fn cache(date: NaiveDate) -> Value {
+    json!([{"date": date.to_string(), "label": "Bio"}])
+}
+
+fn both() -> Vec<String> {
+    vec![ELSEWHERE.to_owned(), HOUSE.to_owned()]
+}
+
+#[tokio::test]
+async fn the_reminder_goes_out_at_its_time_into_every_room_once() {
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+        }),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(eve(17, 59)).await;
+    assert!(reminders(&garbage).await.is_empty());
+    scheduler.round(eve(18, 0)).await;
+    assert_eq!(reminders(&garbage).await, both());
+    let saved = file(&garbage);
+    assert_eq!(saved["last_sent_date"], day().to_string());
+    assert_eq!(saved["last_checked_date"], day().to_string());
+    assert_eq!(saved["pending_reminder"], Value::Null);
+    assert_eq!(saved["posted"]["date"], day().to_string());
+    assert_eq!(saved["posted"]["event_ids"].as_object().unwrap().len(), 2);
+    scheduler.round(eve(18, 5)).await;
+    // A restart in the middle of the evening posts nothing again.
+    restart(&garbage).await;
+    let mut restarted = Scheduler::new(garbage.state.clone());
+    restarted.round(eve(19, 0)).await;
+    assert_eq!(reminders(&garbage).await, both());
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_of_a_delivery_posts_only_where_it_is_missing() {
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_checked_date": day().to_string(),
+            "pending_reminder": {
+                "date": day().to_string(),
+                "pickups": [{"date": day().to_string(), "label": "Bio"}],
+                "sent_room_ids": [HOUSE],
+                "attempt": 2,
+                "created_at": eve(18, 0).to_rfc3339(),
+            },
+            "posted": {
+                "date": day().to_string(),
+                "pickups": [{"date": day().to_string(), "label": "Bio"}],
+                "event_ids": {HOUSE: "$sent-before"},
+                "sent_at": eve(18, 0).to_rfc3339(),
+            },
+        }),
+        720,
+    )
+    .await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(18, 10))
+        .await;
+    assert_eq!(reminders(&garbage).await, [ELSEWHERE]);
+    let saved = file(&garbage);
+    assert_eq!(saved["last_sent_date"], day().to_string());
+    assert_eq!(saved["pending_reminder"], Value::Null);
+    assert_eq!(saved["posted"]["event_ids"][HOUSE], "$sent-before");
+    assert!(saved["posted"]["event_ids"][ELSEWHERE].is_string());
+}
+
+#[tokio::test]
+async fn a_reminder_missed_while_down_goes_out_until_midnight_and_not_after() {
+    let state = json!({
+        "bsr_cache": cache(day()),
+        "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+    });
+    let garbage = with_state(state.clone(), 720).await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(23, 59))
+        .await;
+    assert_eq!(reminders(&garbage).await, both());
+    // Back at midnight: it says "tomorrow", and tomorrow is the collection day itself.
+    let garbage = with_state(state, 720).await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(at(day(), 0, 0)).await;
+    scheduler.round(at(day(), 7, 0)).await;
+    assert!(reminders(&garbage).await.is_empty());
+    assert_eq!(file(&garbage)["pending_reminder"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_day_without_pickups_is_looked_at_again_until_its_evening_ends() {
+    let garbage = with_state(
+        json!({"last_sent_date": (day() - chrono::Duration::days(7)).to_string()}),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(eve(18, 0)).await;
+    assert!(reminders(&garbage).await.is_empty());
+    assert_eq!(file(&garbage)["last_checked_date"], day().to_string());
+    // The schedule has a pickup for it later that evening (a source that was behind).
+    garbage.state.persisted.lock().await.bsr_cache = vec![Pickup {
+        date: day(),
+        label: "Bio".to_owned(),
+    }];
+    scheduler.round(eve(18, 15)).await;
+    assert_eq!(reminders(&garbage).await, both());
+}
+
+#[tokio::test]
+async fn a_reminder_still_pending_at_midnight_expires_unsent() {
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "pending_reminder": {
+                "date": day().to_string(),
+                "pickups": [{"date": day().to_string(), "label": "Bio"}],
+                "sent_room_ids": [HOUSE],
+                "attempt": 9,
+                "created_at": eve(18, 0).to_rfc3339(),
+            },
+        }),
+        720,
+    )
+    .await;
+    Scheduler::new(garbage.state.clone())
+        .round(at(day(), 0, 0))
+        .await;
+    assert!(reminders(&garbage).await.is_empty());
+    let saved = file(&garbage);
+    assert_eq!(saved["pending_reminder"], Value::Null);
+    assert_eq!(saved["last_expired_date"], day().to_string());
+    assert_eq!(saved["last_sent_date"], Value::Null);
+}
+
+#[tokio::test]
+async fn nobody_confirmed_two_hours_on_gets_one_follow_up_as_a_reply() {
+    let garbage = with_state(
+        json!({
+            "bsr_cache": cache(day()),
+            "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+        }),
+        720,
+    )
+    .await;
+    let mut scheduler = Scheduler::new(garbage.state.clone());
+    scheduler.round(eve(18, 0)).await;
+    scheduler.round(eve(19, 59)).await;
+    let replies = |sent: Vec<mxbot_common::testing::Sent>| {
+        let mut rooms: Vec<_> = sent
+            .into_iter()
+            .filter(|s| s.first_line().starts_with("⏰"))
+            .map(|s| s.room.to_string())
+            .collect();
+        rooms.sort();
+        rooms
+    };
+    assert!(replies(garbage.server.sent().await).is_empty());
+    scheduler.round(eve(20, 0)).await;
+    assert_eq!(replies(garbage.server.sent().await), both());
+    let saved = file(&garbage);
+    assert_eq!(saved["posted"]["followup_sent"], true);
+    assert_eq!(saved["posted"]["followup_at"], json!(eve(20, 0)));
+    // Once: also after a restart.
+    scheduler.round(eve(20, 5)).await;
+    restart(&garbage).await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(21, 0))
+        .await;
+    assert_eq!(replies(garbage.server.sent().await).len(), 2);
+}

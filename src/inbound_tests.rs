@@ -11,19 +11,19 @@ use mxbot_common::{
 };
 use serde_json::{json, Value};
 
-const HOUSE: &str = "!house:example.org";
-const ELSEWHERE: &str = "!elsewhere:example.org";
+pub(crate) const HOUSE: &str = "!house:example.org";
+pub(crate) const ELSEWHERE: &str = "!elsewhere:example.org";
 const ADMIN_DM: &str = "!admin-dm:example.org";
 const ADMIN: &str = "@admin:example.org";
 const ALICE: &str = "@alice:example.org";
 const BOB: &str = "@bob:example.org";
 const CAROL: &str = "@carol:example.org";
 
-struct Garbage {
-    server: Homeserver,
-    state: BotState,
+pub(crate) struct Garbage {
+    pub(crate) server: Homeserver,
+    pub(crate) state: BotState,
     inbound: mxbot_common::dispatch::Inbound,
-    store: PathBuf,
+    pub(crate) store: PathBuf,
 }
 
 impl Drop for Garbage {
@@ -66,7 +66,7 @@ async fn garbage_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) 
 }
 
 /// The bot with `persisted` (its reminder state) in `store`, joined as [`garbage_bot`] says.
-async fn start(
+pub(crate) async fn start(
     store: PathBuf,
     persisted: PersistedState,
     first: impl FnOnce(InboundBuilder) -> InboundBuilder,

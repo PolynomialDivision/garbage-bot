@@ -316,11 +316,10 @@ pub(crate) fn followup_text(posted: &PostedReminder, now: DateTime<Tz>) -> (Stri
 }
 
 /// Post the follow-up once, as a reply to the reminder in each room.
-pub(crate) async fn maybe_send_followup(state: &BotState) {
+pub(crate) async fn maybe_send_followup(state: &BotState, now: DateTime<Tz>) {
     let Some(followup_after) = state.followup_after() else {
         return;
     };
-    let now = reminder_now();
     let posted = {
         let mut persisted = state.persisted.lock().await;
         let Some(posted) = persisted.posted.as_mut() else {

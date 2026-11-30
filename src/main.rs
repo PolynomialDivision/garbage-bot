@@ -5,6 +5,8 @@ mod confirm;
 mod inbound_tests;
 mod message;
 mod schedule;
+#[cfg(test)]
+mod scheduler_tests;
 mod sources;
 mod state;
 #[cfg(test)]
