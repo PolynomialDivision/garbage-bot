@@ -421,3 +421,142 @@ async fn ticks_given_while_the_bot_was_away_or_in_a_gap_are_counted_once() {
         .iter()
         .all(|c| c.reaction_ids.len() == 1));
 }
+
+/// What each spelling of a command gets as an answer (its first line), from a resident and
+/// from an admin, through the pipeline.
+#[tokio::test]
+async fn every_command_and_its_misspellings_get_the_same_answer() {
+    let garbage = garbage_bot().await;
+    let corpus: &[&str] = &[
+        "!garbage",
+        "!Garbage",
+        "!GARBAGE",
+        "\n !garbage \n",
+        "!garbage next",
+        "!garbage   next  ",
+        "!Garbage Next",
+        "!garbage\tnext",
+        "!garbage\nweek",
+        "!garbage week",
+        "!garbage WEEK",
+        "!garbage status",
+        "!garbage refresh",
+        "!garbage Refresh",
+        "!garbage refresh now",
+        "!garbage version",
+        "!garbage version 2",
+        "!garbage help",
+        "!garbage HELP",
+        "!garbage ?",
+        "!garbage next week",
+        "!garbage next-per-type",
+        "!garbage nxt",
+        "!garbage 🗑️",
+        "garbage",
+        "garbage next",
+        "!garbag",
+        "!garbages next",
+        "!garbage-next",
+        "x !garbage",
+        "!next",
+        "!help",
+        "!admin",
+        "> <@a:x> !garbage\n\n!garbage",
+        "> <@a:x> hi\n\n!garbage version",
+    ];
+    let mut got = Vec::new();
+    for (n, body) in corpus.iter().enumerate() {
+        for (who, sender) in [("resident", ALICE), ("admin", ADMIN)] {
+            let before = garbage.server.sent().await.len();
+            garbage
+                .deliver(
+                    HOUSE,
+                    vec![from(HOUSE, sender)
+                        .text_msg(*body)
+                        .event_id(OwnedEventId::try_from(format!("$c{n}{who}")).unwrap())
+                        .into_raw_sync()],
+                )
+                .await;
+            let sent = garbage.server.sent().await;
+            let answer = sent[before..]
+                .iter()
+                .map(|s| s.first_line().to_owned())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            got.push(format!("{who} {body:?} => {answer}"));
+        }
+    }
+    let want: &[&str] = &[
+        r#"resident "!garbage" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage" => 🤷 No upcoming pickups found."#,
+        r#"resident "!Garbage" => 🤷 No upcoming pickups found."#,
+        r#"admin "!Garbage" => 🤷 No upcoming pickups found."#,
+        r#"resident "!GARBAGE" => 🤷 No upcoming pickups found."#,
+        r#"admin "!GARBAGE" => 🤷 No upcoming pickups found."#,
+        r#"resident "\n !garbage \n" => 🤷 No upcoming pickups found."#,
+        r#"admin "\n !garbage \n" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage next" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage next" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage   next  " => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage   next  " => 🤷 No upcoming pickups found."#,
+        r#"resident "!Garbage Next" => 🤷 No upcoming pickups found."#,
+        r#"admin "!Garbage Next" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage\tnext" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage\tnext" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage\nweek" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage\nweek" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage week" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage week" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage WEEK" => 🤷 No upcoming pickups found."#,
+        r#"admin "!garbage WEEK" => 🤷 No upcoming pickups found."#,
+        r#"resident "!garbage status" => 🩺 Garbage status"#,
+        r#"admin "!garbage status" => 🩺 Garbage status"#,
+        r#"resident "!garbage refresh" => ⛔ Only admins can do that."#,
+        r#"admin "!garbage refresh" => 🩺 Garbage status"#,
+        r#"resident "!garbage Refresh" => ⛔ Only admins can do that."#,
+        r#"admin "!garbage Refresh" => 🩺 Garbage status"#,
+        r#"resident "!garbage refresh now" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage refresh now" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage version" => 🗑️ garbage-bot v0.1.0"#,
+        r#"admin "!garbage version" => 🗑️ garbage-bot v0.1.0"#,
+        r#"resident "!garbage version 2" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage version 2" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage help" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage help" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage HELP" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage HELP" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage ?" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage ?" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage next week" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage next week" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage next-per-type" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage next-per-type" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage nxt" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage nxt" => 🗑️ Garbage commands"#,
+        r#"resident "!garbage 🗑\u{fe0f}" => 🗑️ Garbage commands"#,
+        r#"admin "!garbage 🗑\u{fe0f}" => 🗑️ Garbage commands"#,
+        r#"resident "garbage" => "#,
+        r#"admin "garbage" => "#,
+        r#"resident "garbage next" => "#,
+        r#"admin "garbage next" => "#,
+        r#"resident "!garbag" => "#,
+        r#"admin "!garbag" => "#,
+        r#"resident "!garbages next" => "#,
+        r#"admin "!garbages next" => "#,
+        r#"resident "!garbage-next" => "#,
+        r#"admin "!garbage-next" => "#,
+        r#"resident "x !garbage" => "#,
+        r#"admin "x !garbage" => "#,
+        r#"resident "!next" => "#,
+        r#"admin "!next" => "#,
+        r#"resident "!help" => "#,
+        r#"admin "!help" => "#,
+        r#"resident "!admin" => "#,
+        r#"admin "!admin" => 🔒 Admin commands only work in a direct chat with me."#,
+        r#"resident "> <@a:x> !garbage\n\n!garbage" => "#,
+        r#"admin "> <@a:x> !garbage\n\n!garbage" => "#,
+        r#"resident "> <@a:x> hi\n\n!garbage version" => "#,
+        r#"admin "> <@a:x> hi\n\n!garbage version" => "#,
+    ];
+    assert_eq!(got, want);
+}
