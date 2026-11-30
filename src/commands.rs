@@ -23,7 +23,9 @@ pub(crate) enum GarbageCommand {
 }
 
 /// The `!garbage` verbs, in the order of the help. A reply's quoted fallback
-/// makes a message no command, as before the table.
+/// makes a message no command, as before the table. `refresh` is for admins,
+/// but open in the table: [`handle_garbage_command`] refuses others, and words
+/// after it get the help from anyone, as they always did.
 pub(crate) const COMMANDS: Commands = Commands::family(
     "garbage",
     &[
@@ -31,18 +33,18 @@ pub(crate) const COMMANDS: Commands = Commands::family(
         Spec::new("next", "⏭️", "next pickup"),
         Spec::new("week", "📆", "next 7 days"),
         Spec::new("status", "🩺", "source health"),
-        Spec::new("refresh", "🔄", "reload (admin)").admin(),
+        Spec::new("refresh", "🔄", "reload (admin)"),
         Spec::new("version", "🏷️", "build version"),
         Spec::new("help", "", "this help").hidden(),
     ],
 )
 .raw_body();
 
-/// Admins are checked when `refresh` runs, in [`handle_garbage_command`].
-pub(crate) fn parse_garbage_command(body: &str) -> Option<GarbageCommand> {
-    match COMMANDS.parse(body) {
-        Parsed::NotOurs => None,
-        Parsed::Run(invocation) if invocation.rest.is_empty() => Some(match invocation.spec.name {
+/// The command the table found. Admins are checked when `refresh` runs, in
+/// [`handle_garbage_command`].
+pub(crate) fn garbage_command(call: &Call) -> GarbageCommand {
+    match call {
+        Call::Run { spec, rest, .. } if rest.is_empty() => match spec.name {
             "" => GarbageCommand::NextPerType,
             "next" => GarbageCommand::NextEvent,
             "week" => GarbageCommand::Week,
@@ -50,9 +52,9 @@ pub(crate) fn parse_garbage_command(body: &str) -> Option<GarbageCommand> {
             "refresh" => GarbageCommand::Refresh,
             "version" => GarbageCommand::Version,
             _ => GarbageCommand::Help,
-        }),
+        },
         // An unknown verb, or words after a known one.
-        _ => Some(GarbageCommand::Help),
+        _ => GarbageCommand::Help,
     }
 }
 

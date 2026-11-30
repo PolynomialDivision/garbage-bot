@@ -31,9 +31,9 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use futures_util::FutureExt;
 use mxbot_common::{
-    command::{Commands, Parsed, Spec},
+    command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
-    dispatch::{Command, Event, InboundBuilder, Reaction, Redaction},
+    dispatch::{Call, Command, Event, InboundBuilder, Reaction, Redaction},
     format::{html_escape as escape_html, Message, Notify},
     matrix_sdk::{
         self,
@@ -260,10 +260,8 @@ fn inbound(state: &BotState) -> InboundBuilder {
         .on_command(move |event: Event, command: Command| {
             let state = commands.clone();
             async move {
-                // the table's own reading, words after a verb included (`Help`)
-                if let Some(cmd) = parse_garbage_command(command.said.raw_body()) {
-                    handle_garbage_command(state, event.room, cmd, event.sender).await;
-                }
+                let cmd = garbage_command(&command.call);
+                handle_garbage_command(state, event.room, cmd, event.sender).await;
             }
         })
         .on_reaction(move |event: Event, reaction: Reaction| {

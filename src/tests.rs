@@ -109,6 +109,22 @@ fn pickup(days_from_today: i64, label: &str) -> Pickup {
 
 // ── Command parsing ───────────────────────────────────────────────────────
 
+/// What the pipeline makes of `body` with the table, then the bot of that.
+fn parse_garbage_command(body: &str) -> Option<GarbageCommand> {
+    use mxbot_common::command::Parsed;
+    let call = match COMMANDS.parse(body) {
+        Parsed::Run(inv) => Call::Run {
+            spec: inv.spec,
+            word: inv.word.to_owned(),
+            rest: inv.rest.to_owned(),
+        },
+        Parsed::Unknown(word) => Call::Unknown(word.to_owned()),
+        Parsed::Refused(spec) => Call::Refused(spec),
+        Parsed::NotOurs => return None,
+    };
+    Some(garbage_command(&call))
+}
+
 #[test]
 fn parses_bare_command_as_next_per_type() {
     assert_eq!(
