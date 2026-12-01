@@ -23,7 +23,7 @@ const CAROL: &str = "@carol:example.org";
 pub(crate) struct Garbage {
     pub(crate) server: Homeserver,
     pub(crate) state: BotState,
-    inbound: mxbot_common::dispatch::Inbound,
+    pub(crate) inbound: mxbot_common::dispatch::Inbound,
     pub(crate) store: PathBuf,
 }
 
@@ -66,8 +66,23 @@ async fn garbage_bot_with(first: impl FnOnce(InboundBuilder) -> InboundBuilder) 
     start(store, persisted, first).await
 }
 
-/// The bot with `persisted` (its reminder state) in `store`, joined as [`garbage_bot`] says.
+/// The bot with `persisted` (its reminder state) in `store`, joined as [`garbage_bot`] says,
+/// after its first sync as `main` runs it (what it brought handled: the pipeline caught up).
 pub(crate) async fn start(
+    store: PathBuf,
+    persisted: PersistedState,
+    first: impl FnOnce(InboundBuilder) -> InboundBuilder,
+) -> Garbage {
+    let garbage = started_away(store, persisted, first).await;
+    garbage.deliver(HOUSE, Vec::new()).await;
+    tokio::time::timeout(Duration::from_secs(5), garbage.inbound.wait_caught_up())
+        .await
+        .expect("caught up");
+    garbage
+}
+
+/// [`start`] before its first sync: what happened while the bot was away is not all in yet.
+pub(crate) async fn started_away(
     store: PathBuf,
     persisted: PersistedState,
     first: impl FnOnce(InboundBuilder) -> InboundBuilder,
@@ -768,4 +783,73 @@ async fn every_command_and_its_misspellings_get_the_same_answer() {
         r#"admin "> <@a:x> hi\n\n!garbage version" => "#,
     ];
     assert_eq!(got, want);
+}
+
+/// The bot was down when the follow-up fell due, and Alice ticked ✅ meanwhile: it says nobody
+/// confirmed only once it has heard what happened while it was away (here: nothing until its
+/// first sync, the reading back slow), and then it does not, because Alice did.
+#[tokio::test]
+async fn no_nobody_confirmed_before_the_ticks_given_while_the_bot_was_away_are_in() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let store = std::env::temp_dir().join(format!("garbage-inbound-{}", TransactionId::new()));
+    let tomorrow = reminder_now().date_naive() + chrono::Duration::days(1);
+    let persisted = PersistedState {
+        posted: Some(PostedReminder {
+            date: tomorrow,
+            pickups: vec![Pickup {
+                date: tomorrow,
+                label: "Bio".to_owned(),
+            }],
+            event_ids: HashMap::from([(HOUSE.to_owned(), "$reminder".to_owned())]),
+            // the follow-up two hours on was due an hour ago
+            sent_at: reminder_now_utc() - chrono::Duration::hours(3),
+            confirmations: Vec::new(),
+            followup_sent: false,
+            followup_at: None,
+            followup_event_ids: HashMap::new(),
+        }),
+        ..PersistedState::default()
+    };
+    let garbage = started_away(store, persisted, |inbound| {
+        inbound.clock(|| std::time::SystemTime::now() - Duration::from_secs(4 * 3600))
+    })
+    .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"chunk": [tick(ALICE, "$alice", 30)]}))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount(garbage.server.server())
+        .await;
+    garbage
+        .state
+        .settings
+        .store()
+        .set("followup_minutes", "120")
+        .await
+        .unwrap();
+    let follow_ups = |sent: Vec<mxbot_common::testing::Sent>| {
+        sent.into_iter()
+            .filter(|s| s.first_line().starts_with("⏰"))
+            .count()
+    };
+    let mut scheduler = crate::schedule::Scheduler::new(garbage.state.clone());
+    // up, not synced yet (the homeserver away, or just slow): the follow-up waits
+    let next = mxbot_common::schedule::Rounds::round(&mut scheduler, chrono::Utc::now()).await;
+    assert_eq!(follow_ups(garbage.server.sent().await), 0);
+    assert!(next.is_some_and(|at| at <= chrono::Utc::now() + chrono::Duration::seconds(10)));
+    // the first sync; the start's reading back still under way
+    garbage.server.join(&garbage.state.bot, room(HOUSE)).await;
+    mxbot_common::schedule::Rounds::round(&mut scheduler, chrono::Utc::now()).await;
+    assert_eq!(follow_ups(garbage.server.sent().await), 0);
+    tokio::time::timeout(Duration::from_secs(5), garbage.inbound.wait_caught_up())
+        .await
+        .expect("caught up");
+    assert_eq!(garbage.confirmed().await, [ALICE]);
+    mxbot_common::schedule::Rounds::round(&mut scheduler, chrono::Utc::now()).await;
+    assert_eq!(follow_ups(garbage.server.sent().await), 0);
+    let posted = garbage.state.persisted.read(|p| p.posted.clone()).unwrap();
+    assert!(!posted.followup_sent);
 }

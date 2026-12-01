@@ -175,11 +175,18 @@ impl Rounds for Scheduler {
         let mut decide = |slot: Slot| decide_reminder(state, slot, now);
         let decided = self.reminder.round(&Sent(state), now, &mut decide).await;
         let delivering = self.deliveries.round(&Delivering(state), now).await;
-        let mut follow_up = |_: (NaiveDate, DateTime<chrono::Utc>)| send_followup(state, now);
-        let followup = self
-            .followup
-            .round(&FollowUp(state), now, &mut follow_up)
-            .await;
+        let followup = if caught_up(state) {
+            let mut follow_up = |_: (NaiveDate, DateTime<chrono::Utc>)| send_followup(state, now);
+            self.followup
+                .round(&FollowUp(state), now, &mut follow_up)
+                .await
+        } else {
+            // A tick given while the bot was away may not be in yet: no "nobody has confirmed"
+            // before it is. A follow-up that is due waits and is looked at again shortly.
+            followup_waits(state, now)
+                .await
+                .then(|| now + chrono::Duration::from_std(CATCH_UP_LOOK).expect("short"))
+        };
         schedule::earliest([decided, delivering, followup])
     }
 }
@@ -331,6 +338,27 @@ impl Deliver for Delivering<'_> {
     fn describe(&self, pending: &PendingReminder) -> String {
         format!("reminder for {}", pending.date)
     }
+}
+
+/// How soon a due follow-up looks again while the bot has not caught up yet.
+const CATCH_UP_LOOK: Duration = Duration::from_secs(10);
+
+/// Whether the bot has heard what happened while it was away (the pipeline caught up since its
+/// start): until then a ✅ given meanwhile may not be counted yet.
+fn caught_up(state: &BotState) -> bool {
+    state
+        .bot
+        .started_inbound()
+        .is_none_or(|inbound| inbound.caught_up())
+}
+
+/// Whether a follow-up is due by `now` (and waits for [`caught_up`]).
+async fn followup_waits(state: &BotState, now: DateTime<chrono::Utc>) -> bool {
+    let book = FollowUp(state);
+    book.entries()
+        .await
+        .iter()
+        .any(|entry| entry.1 <= now && now < followup_deadline(entry.0))
 }
 
 /// The follow-up as a one-time slot: due once while nobody confirmed (see
