@@ -6,11 +6,14 @@
 //! real clock.
 
 use chrono::{NaiveDate, TimeZone};
-use mxbot_common::{matrix_sdk::ruma::TransactionId, schedule::Rounds};
+use mxbot_common::{
+    matrix_sdk::ruma::{event_id, TransactionId},
+    schedule::Rounds,
+};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::inbound_tests::{start, Garbage, ELSEWHERE, HOUSE};
+use crate::inbound_tests::{from, start, Garbage, ALICE, BOB, ELSEWHERE, HOUSE};
 
 /// The collection day of these tests.
 fn day() -> NaiveDate {
@@ -391,4 +394,112 @@ async fn an_evening_without_a_collection_shows_the_next_evening_as_due() {
     let t = status();
     assert_eq!(t.last_outcome, Some(Round::Ok));
     assert_eq!(t.next_due, next_evening());
+}
+
+/// `reminder_state.json` as the image before this one leaves it, every field set: the
+/// reminder for the collection day sent to the house room at 18:00 and still on its way to the
+/// other one, Alice's ✅ on it, its follow-up sent at 20:00, a reminder given up two weeks
+/// ago, both schedules cached and the schedule ID looked up.
+fn every_field() -> Value {
+    let pickups = json!([{"date": day().to_string(), "label": "Bio"}]);
+    json!({
+        "bsr_cache": cache(day()),
+        "br_cache": [{"date": day().to_string(), "label": "Paper"}],
+        "last_checked_date": day().to_string(),
+        "last_sent_date": (day() - chrono::Duration::days(7)).to_string(),
+        "last_expired_date": (day() - chrono::Duration::days(14)).to_string(),
+        "pending_reminder": {
+            "date": day().to_string(),
+            "pickups": pickups,
+            "sent_room_ids": [HOUSE],
+            "attempt": 3,
+            "created_at": eve(18, 0),
+        },
+        "posted": {
+            "date": day().to_string(),
+            "pickups": pickups,
+            "event_ids": {HOUSE: "$sent-before"},
+            "sent_at": eve(18, 0),
+            "confirmations": [{
+                "user_id": ALICE,
+                "name": "Alice",
+                "at": eve(20, 5),
+                "reaction_ids": ["$tap-alice"],
+            }],
+            "followup_sent": true,
+            "followup_at": eve(20, 0),
+            "followup_event_ids": {HOUSE: "$followup-before"},
+        },
+        "bsr_lookup": {
+            "address": {"street": "Example Street", "number": "1", "plz": "12345"},
+            "schedule_id": "schedule-1",
+        },
+    })
+}
+
+#[tokio::test]
+async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
+    // every field is one the image before knows, and set
+    let file_before = every_field();
+    let parsed: PersistedState = serde_json::from_value(file_before.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), file_before);
+
+    let garbage = with_state(file_before, 720).await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(20, 10))
+        .await;
+    // only where it was missing, and no second follow-up
+    assert_eq!(reminders(&garbage).await, [ELSEWHERE]);
+    assert_eq!(posted(&garbage).await.len(), 1);
+    let saved = file(&garbage);
+    assert_eq!(saved["pending_reminder"], Value::Null);
+    assert_eq!(saved["last_sent_date"], day().to_string());
+    assert_eq!(saved["posted"]["event_ids"][HOUSE], "$sent-before");
+    assert!(saved["posted"]["event_ids"][ELSEWHERE].is_string());
+    assert_eq!(saved["posted"]["followup_sent"], true);
+    assert_eq!(
+        saved["posted"]["followup_event_ids"][HOUSE],
+        "$followup-before"
+    );
+
+    // Bob's ✅ on the reminder posted before counts; Alice takes hers back by its ID
+    garbage
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, BOB)
+                .reaction(event_id!("$sent-before"), "✅")
+                .event_id(event_id!("$tap-bob"))
+                .into_raw_sync()],
+        )
+        .await;
+    garbage
+        .deliver(
+            HOUSE,
+            vec![from(HOUSE, ALICE)
+                .redaction(event_id!("$tap-alice"))
+                .event_id(event_id!("$untap-alice"))
+                .into_raw_sync()],
+        )
+        .await;
+    let confirmed: Vec<Value> = file(&garbage)["posted"]["confirmations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["user_id"].clone())
+        .collect();
+    assert_eq!(confirmed, [BOB]);
+    let saved = file(&garbage);
+    assert_eq!(
+        saved["last_expired_date"],
+        (day() - chrono::Duration::days(14)).to_string()
+    );
+    assert_eq!(saved["bsr_lookup"]["schedule_id"], "schedule-1");
+    assert_eq!(saved["br_cache"][0]["label"], "Paper");
+
+    // a restart: nothing posted again
+    restart(&garbage).await;
+    Scheduler::new(garbage.state.clone())
+        .round(eve(20, 30))
+        .await;
+    assert_eq!(posted(&garbage).await.len(), 1);
 }

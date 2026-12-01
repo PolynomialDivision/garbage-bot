@@ -15,8 +15,8 @@ pub(crate) const HOUSE: &str = "!house:example.org";
 pub(crate) const ELSEWHERE: &str = "!elsewhere:example.org";
 const ADMIN_DM: &str = "!admin-dm:example.org";
 const ADMIN: &str = "@admin:example.org";
-const ALICE: &str = "@alice:example.org";
-const BOB: &str = "@bob:example.org";
+pub(crate) const ALICE: &str = "@alice:example.org";
+pub(crate) const BOB: &str = "@bob:example.org";
 const CAROL: &str = "@carol:example.org";
 
 pub(crate) struct Garbage {
@@ -153,7 +153,7 @@ async fn open_live(
 
 impl Garbage {
     /// `events` in `room`, one sync, handled.
-    async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+    pub(crate) async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
         deliver(
             self.server.server(),
             &self.state.bot.client,
@@ -201,7 +201,7 @@ impl Garbage {
     }
 }
 
-fn from(
+pub(crate) fn from(
     room_id: &str,
     sender: &str,
 ) -> mxbot_common::testing::sdk_test::event_factory::EventFactory {
