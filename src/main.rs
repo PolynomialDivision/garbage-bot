@@ -23,7 +23,6 @@ use state::*;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -46,6 +45,7 @@ use mxbot_common::{
         },
         Room,
     },
+    persist::{IfDamaged, JsonFile, NotSaved},
     reaction, reply,
     send::{self, SendKey},
     settings::Settings,
@@ -53,7 +53,12 @@ use mxbot_common::{
     Bot,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{fs, sync::Mutex, time::sleep};
+use tokio::{sync::Mutex, time::sleep};
+// for the tests (`use super::*`)
+#[cfg(test)]
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use tokio::fs;
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -157,9 +162,13 @@ async fn main() -> Result<()> {
         info!("Berlin Recycling credentials configured, paper pickups enabled");
     }
 
-    let reminder_state_path = store_path.join("reminder_state.json");
-    let persisted = load_persisted_state(&reminder_state_path).await;
-    if let Some(ref pending) = persisted.pending_reminder {
+    // A file that does not parse is moved aside and the bot starts empty.
+    let persisted: JsonFile<PersistedState> = JsonFile::open(
+        store_path.join("reminder_state.json"),
+        IfDamaged::Quarantine,
+    )
+    .await?;
+    if let Some(ref pending) = persisted.read(|p| p.pending_reminder.clone()) {
         info!(
             "Restart recovery: found pending reminder for {} (attempt {}, {} room(s) already confirmed): will resume delivery",
             pending.date,
@@ -170,19 +179,17 @@ async fn main() -> Result<()> {
 
     let schedule_id = configured_schedule_id.or_else(|| {
         let address = bsr_address.as_ref()?;
-        let id = persisted.remembered_schedule_id(address)?;
+        let id = persisted.read(|p| p.remembered_schedule_id(address))?;
         info!("Using the remembered BSR schedule_id: {id}");
         Some(id)
     });
 
-    let persisted = Arc::new(Mutex::new(persisted));
     let live = Live::open(
         "reminder edits",
         bot.client.clone(),
         Reminders {
             persisted: persisted.clone(),
             waste_colors: config.waste_colors.clone(),
-            path: reminder_state_path.clone(),
         },
         store_path.join("live-outbox.json"),
     )
@@ -196,7 +203,6 @@ async fn main() -> Result<()> {
         waste_colors: config.waste_colors,
         settings,
         http: http_client(),
-        reminder_state_path,
         live: live.clone(),
         persisted,
         bsr_health: Arc::new(Mutex::new(SourceHealth::default())),

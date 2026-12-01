@@ -4,9 +4,9 @@ use super::*;
 
 // ── Persistent state ─────────────────────────────────────────────────────────
 //
-// Survives container restarts via a JSON file on the `store` volume (already
-// used for the Matrix session/crypto store, so it's already durable). Written
-// atomically (tmp file + rename) so a kill mid-write can't corrupt it.
+// Survives container restarts via `store/reminder_state.json` (a `persist::JsonFile`: each
+// change saved under its lock, written atomically). A file that does not parse is moved
+// aside and the bot starts empty.
 
 /// The most recent reminder that reached at least one room: where it was
 /// posted and who confirmed it. Persisted so ✅ taps keep working (and the
@@ -122,36 +122,6 @@ impl PersistedState {
     }
 }
 
-pub(crate) async fn load_persisted_state(path: &Path) -> PersistedState {
-    match fs::read_to_string(path).await {
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(state) => state,
-            Err(e) => {
-                let backup = path.with_file_name(format!(
-                    "reminder_state.corrupt-{}.json",
-                    chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-                ));
-                match fs::rename(path, &backup).await {
-                    Ok(()) => error!("Reminder state file at {path:?} is corrupt ({e}); moved it to {backup:?} and starting with empty state"),
-                    Err(rename_error) => error!("Reminder state file at {path:?} is corrupt ({e}); failed to preserve it at {backup:?}: {rename_error}. Starting with empty state"),
-                }
-                PersistedState::default()
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
-        Err(e) => {
-            error!("Failed to read reminder state file at {path:?} ({e}): starting fresh.");
-            PersistedState::default()
-        }
-    }
-}
-
-pub(crate) async fn save_persisted_state(path: &Path, state: &PersistedState) {
-    if let Err(e) = mxbot_common::persist::save_json_atomic(path, state).await {
-        error!("Failed to persist reminder state to {path:?}: {e:#}");
-    }
-}
-
 /// Operational health of one schedule source, for `!garbage status`/`refresh`.
 /// Intentionally not persisted. It's operational telemetry, not data that
 /// needs to survive a restart (the pickup caches inside `PersistedState` are
@@ -180,14 +150,11 @@ pub(crate) struct BotState {
     /// Reminder time and lateness, adjustable with `!admin set`.
     pub(crate) settings: Settings<ReminderSettings>,
     pub(crate) http: reqwest::Client,
-    /// Path to the persisted reminder-state JSON file (not the store
-    /// *directory*: see `reminder_state_path` in `main`), on the same
-    /// bind-mounted volume as the Matrix session store so it survives
-    /// container restarts/recreation.
-    pub(crate) reminder_state_path: PathBuf,
     /// The reminder and its follow-up, edited in place (in order, from the latest state).
     pub(crate) live: Live<Reminders>,
-    pub(crate) persisted: Arc<Mutex<PersistedState>>,
+    /// `store/reminder_state.json`, on the same bind-mounted volume as the Matrix session
+    /// store so it survives container restarts/recreation.
+    pub(crate) persisted: JsonFile<PersistedState>,
     pub(crate) bsr_health: Arc<Mutex<SourceHealth>>,
     pub(crate) br_health: Arc<Mutex<SourceHealth>>,
 }

@@ -41,7 +41,10 @@ async fn with_state(file: Value, lateness: u32) -> Garbage {
     std::fs::create_dir_all(&store).unwrap();
     let path = store.join("reminder_state.json");
     std::fs::write(&path, file.to_string()).unwrap();
-    let persisted = load_persisted_state(&path).await;
+    let persisted = JsonFile::<PersistedState>::open(&path, IfDamaged::Quarantine)
+        .await
+        .unwrap()
+        .read(Clone::clone);
     let garbage = start(store, persisted, |inbound| inbound).await;
     let settings = garbage.state.settings.store();
     settings.set("reminder_time", "18:00").await.unwrap();
@@ -55,14 +58,12 @@ async fn with_state(file: Value, lateness: u32) -> Garbage {
 
 /// A restart: the state as the file has it.
 async fn restart(garbage: &Garbage) {
-    *garbage.state.persisted.lock().await =
-        load_persisted_state(&garbage.state.reminder_state_path).await;
+    garbage.state.persisted.reload().await.unwrap();
 }
 
 /// The state file as JSON.
 fn file(garbage: &Garbage) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(&garbage.state.reminder_state_path).unwrap())
-        .unwrap()
+    serde_json::from_str(&std::fs::read_to_string(garbage.state.persisted.path()).unwrap()).unwrap()
 }
 
 /// What the bot posted, as (room, first line), in order.
@@ -192,10 +193,17 @@ async fn a_day_without_pickups_is_looked_at_again_until_its_evening_ends() {
     assert!(reminders(&garbage).await.is_empty());
     assert_eq!(file(&garbage)["last_checked_date"], day().to_string());
     // The schedule has a pickup for it later that evening (a source that was behind).
-    garbage.state.persisted.lock().await.bsr_cache = vec![Pickup {
-        date: day(),
-        label: "Bio".to_owned(),
-    }];
+    garbage
+        .state
+        .persisted
+        .change(|p| {
+            p.bsr_cache = vec![Pickup {
+                date: day(),
+                label: "Bio".to_owned(),
+            }]
+        })
+        .await
+        .unwrap();
     scheduler.round(eve(18, 15)).await;
     assert_eq!(reminders(&garbage).await, both());
 }
@@ -385,10 +393,17 @@ async fn an_evening_without_a_collection_shows_the_next_evening_as_due() {
     assert!(posted(&quiet).await.is_empty());
 
     // The schedule has a pickup for the next day later that evening: the reminder goes out.
-    garbage.state.persisted.lock().await.bsr_cache = vec![Pickup {
-        date: day(),
-        label: "Bio".to_owned(),
-    }];
+    garbage
+        .state
+        .persisted
+        .change(|p| {
+            p.bsr_cache = vec![Pickup {
+                date: day(),
+                label: "Bio".to_owned(),
+            }]
+        })
+        .await
+        .unwrap();
     scheduler.round(eve(21, 0)).await;
     assert_eq!(reminders(&garbage).await, both());
     let t = status();

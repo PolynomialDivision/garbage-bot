@@ -202,25 +202,28 @@ pub(crate) fn describe_reminder_state(persisted: &PersistedState) -> String {
 }
 
 pub(crate) async fn build_status_message(state: &BotState) -> (String, String) {
-    let persisted = state.persisted.lock().await;
+    let (bsr_cached, br_cached, reminder) = state.persisted.read(|persisted| {
+        (
+            persisted.bsr_cache.len(),
+            persisted.br_cache.len(),
+            describe_reminder_state(persisted),
+        )
+    });
     let bsr_health = state.bsr_health.lock().await.clone();
 
     let mut lines = vec!["🩺 Garbage status".to_owned()];
     lines.push(format!(
         "♻️ BSR: {}",
-        describe_source_health(&bsr_health, persisted.bsr_cache.len())
+        describe_source_health(&bsr_health, bsr_cached)
     ));
     if state.berlin_recycling_creds.is_some() {
         let br_health = state.br_health.lock().await.clone();
         lines.push(format!(
             "📄 Paper: {}",
-            describe_source_health(&br_health, persisted.br_cache.len())
+            describe_source_health(&br_health, br_cached)
         ));
     }
-    lines.push(format!(
-        "⏰ Reminder: {}",
-        describe_reminder_state(&persisted)
-    ));
+    lines.push(format!("⏰ Reminder: {reminder}"));
 
     reply::plain_and_html(lines.join("\n"))
 }

@@ -1,6 +1,7 @@
 //! What reaches the bot and what it answers, against the mock homeserver.
 
 use super::*;
+use crate::tests::load_persisted_state;
 use mxbot_common::{
     matrix_sdk::ruma::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation,
@@ -100,7 +101,12 @@ pub(crate) async fn start(
     )
     .await
     .unwrap();
-    let persisted = Arc::new(Mutex::new(persisted));
+    // the file as `main` opens it
+    let path = store.join("reminder_state.json");
+    mxbot_common::persist::save_json_atomic(&path, &persisted)
+        .await
+        .unwrap();
+    let persisted = JsonFile::open(path, IfDamaged::Quarantine).await.unwrap();
     let live = open_live(&bot, &store, &persisted).await;
     let state = BotState {
         bot,
@@ -111,7 +117,6 @@ pub(crate) async fn start(
         waste_colors: HashMap::new(),
         settings,
         http: http_client(),
-        reminder_state_path: store.join("reminder_state.json"),
         live,
         persisted,
         bsr_health: Arc::new(Mutex::new(SourceHealth::default())),
@@ -130,7 +135,7 @@ pub(crate) async fn start(
 async fn open_live(
     bot: &Bot,
     store: &Path,
-    persisted: &Arc<Mutex<PersistedState>>,
+    persisted: &JsonFile<PersistedState>,
 ) -> Live<Reminders> {
     use mxbot_common::outbox::{json::JsonStore, Outbox, Policy};
     let outbox = Outbox::new(
@@ -146,7 +151,6 @@ async fn open_live(
     let reminders = Reminders {
         persisted: persisted.clone(),
         waste_colors: HashMap::new(),
-        path: store.join("reminder_state.json"),
     };
     Live::new(bot.client.clone(), reminders, outbox)
 }
@@ -186,8 +190,7 @@ impl Garbage {
 
     /// Who confirmed the reminder, in order.
     async fn confirmed(&self) -> Vec<String> {
-        let persisted = self.state.persisted.lock().await;
-        let posted = persisted.posted.as_ref().unwrap();
+        let posted = self.state.persisted.read(|p| p.posted.clone()).unwrap();
         posted
             .confirmations
             .iter()
@@ -196,8 +199,9 @@ impl Garbage {
     }
 
     async fn confirmations(&self) -> usize {
-        let persisted = self.state.persisted.lock().await;
-        persisted.posted.as_ref().unwrap().confirmations.len()
+        self.state
+            .persisted
+            .read(|p| p.posted.as_ref().unwrap().confirmations.len())
     }
 }
 
@@ -620,8 +624,7 @@ async fn ticks_given_while_the_bot_was_away_or_in_a_gap_are_counted_once() {
     )
     .await;
     assert_eq!(garbage.confirmed().await, [ALICE, CAROL]);
-    let persisted = garbage.state.persisted.lock().await;
-    let posted = persisted.posted.as_ref().unwrap();
+    let posted = garbage.state.persisted.read(|p| p.posted.clone()).unwrap();
     assert!(posted
         .confirmations
         .iter()

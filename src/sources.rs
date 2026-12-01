@@ -152,12 +152,15 @@ pub(crate) async fn bsr_schedule_id(state: &BotState) -> Result<String> {
     info!("Resolved schedule_id: {id}");
 
     *state.bsr_schedule_id.lock().await = Some(id.clone());
-    let mut persisted = state.persisted.lock().await;
-    persisted.bsr_lookup = Some(BsrLookup {
+    let lookup = BsrLookup {
         address: address.clone(),
         schedule_id: id.clone(),
-    });
-    save_persisted_state(&state.reminder_state_path, &persisted).await;
+    };
+    state
+        .persisted
+        .change(|persisted| persisted.bsr_lookup = Some(lookup))
+        .await
+        .unwrap_or_else(NotSaved::logged);
     Ok(id)
 }
 
@@ -370,25 +373,32 @@ pub(crate) async fn fetch_all_pickups(state: &BotState) -> Vec<Pickup> {
     };
 
     let today = reminder_now().date_naive();
-    let mut persisted = state.persisted.lock().await;
-    persisted.bsr_cache = apply_fetch_outcome(
-        "BSR",
-        &persisted.bsr_cache,
-        bsr_outcome,
-        &mut *state.bsr_health.lock().await,
-        today,
-    );
-    if let Some(br_outcome) = br_outcome {
-        persisted.br_cache = apply_fetch_outcome(
-            "Berlin Recycling",
-            &persisted.br_cache,
-            br_outcome,
-            &mut *state.br_health.lock().await,
-            today,
-        );
-    }
-    save_persisted_state(&state.reminder_state_path, &persisted).await;
-    combined_cache(&persisted, state.berlin_recycling_creds.is_some())
+    let with_br = state.berlin_recycling_creds.is_some();
+    let mut bsr_health = state.bsr_health.lock().await;
+    let mut br_health = state.br_health.lock().await;
+    state
+        .persisted
+        .change(|persisted| {
+            persisted.bsr_cache = apply_fetch_outcome(
+                "BSR",
+                &persisted.bsr_cache,
+                bsr_outcome,
+                &mut bsr_health,
+                today,
+            );
+            if let Some(br_outcome) = br_outcome {
+                persisted.br_cache = apply_fetch_outcome(
+                    "Berlin Recycling",
+                    &persisted.br_cache,
+                    br_outcome,
+                    &mut br_health,
+                    today,
+                );
+            }
+            combined_cache(persisted, with_br)
+        })
+        .await
+        .unwrap_or_else(NotSaved::logged)
 }
 
 pub(crate) fn combined_cache(persisted: &PersistedState, with_br: bool) -> Vec<Pickup> {
@@ -421,8 +431,9 @@ pub(crate) async fn current_pickups(state: &BotState) -> Vec<Pickup> {
         return fetch_all_pickups(state).await;
     }
     let today = now.date_naive();
-    let persisted = state.persisted.lock().await;
-    combined_cache(&persisted, state.berlin_recycling_creds.is_some())
+    state
+        .persisted
+        .read(|persisted| combined_cache(persisted, state.berlin_recycling_creds.is_some()))
         .into_iter()
         .filter(|p| p.date >= today)
         .collect()

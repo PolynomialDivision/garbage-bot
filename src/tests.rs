@@ -645,6 +645,22 @@ fn reminder_transaction_id_is_stable_per_date_pickups_and_room() {
 
 // ── Persisted state: load/save round trip and corruption handling ────────
 
+/// The state as `main` opens it.
+pub(crate) async fn load_persisted_state(path: &Path) -> PersistedState {
+    JsonFile::<PersistedState>::open(path, IfDamaged::Quarantine)
+        .await
+        .unwrap()
+        .read(Clone::clone)
+}
+
+/// `state` saved as a change of the bot's state saves it.
+async fn save_persisted_state(path: &Path, state: &PersistedState) {
+    let file = JsonFile::<PersistedState>::open(path, IfDamaged::Quarantine)
+        .await
+        .unwrap();
+    file.change(|s| *s = state.clone()).await.unwrap();
+}
+
 #[tokio::test]
 async fn persisted_state_missing_file_yields_default() {
     let dir = std::env::temp_dir().join(format!("garbage-bot-test-{}", uuid_ish()));
@@ -673,7 +689,7 @@ async fn persisted_state_corrupt_file_yields_default_not_panic() {
     assert!(backup
         .file_name()
         .to_string_lossy()
-        .starts_with("reminder_state.corrupt-"));
+        .starts_with("reminder_state.json.corrupt-"));
 }
 
 #[tokio::test]

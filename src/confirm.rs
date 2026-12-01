@@ -9,13 +9,12 @@ pub(crate) async fn handle_reaction(state: BotState, event: Event, reaction: Rea
         return;
     }
     let related_id = reaction.target.to_string();
-    let is_reminder = {
-        let persisted = state.persisted.lock().await;
+    let is_reminder = state.persisted.read(|persisted| {
         persisted
             .posted
             .as_ref()
             .is_some_and(|posted| posted.is_reminder_event(&related_id))
-    };
+    });
     if !is_reminder {
         return; // not the current reminder
     }
@@ -25,30 +24,28 @@ pub(crate) async fn handle_reaction(state: BotState, event: Event, reaction: Rea
         .await
         .unwrap_or_else(|| event.sender.localpart().to_owned());
 
-    let posted = {
-        let mut persisted = state.persisted.lock().await;
-        let Some(posted) = persisted
-            .posted
-            .as_mut()
-            .filter(|posted| posted.is_reminder_event(&related_id))
-        else {
-            return;
-        };
-        let reaction_id = event.event_id.to_string();
-        if !add_confirmation(
-            posted,
-            event.sender.as_str(),
-            &name,
-            reminder_now_utc(),
-            &reaction_id,
-        ) {
-            // Already confirmed; the extra reaction is remembered for retraction.
-            save_persisted_state(&state.reminder_state_path, &persisted).await;
-            return;
-        }
-        let posted = posted.clone();
-        save_persisted_state(&state.reminder_state_path, &persisted).await;
-        posted
+    let reaction_id = event.event_id.to_string();
+    let added = state
+        .persisted
+        .change(|persisted| {
+            let posted = persisted
+                .posted
+                .as_mut()
+                .filter(|posted| posted.is_reminder_event(&related_id))?;
+            // Already confirmed: the extra reaction is only remembered for retraction.
+            add_confirmation(
+                posted,
+                event.sender.as_str(),
+                &name,
+                reminder_now_utc(),
+                &reaction_id,
+            )
+            .then(|| posted.clone())
+        })
+        .await
+        .unwrap_or_else(NotSaved::logged);
+    let Some(posted) = added else {
+        return;
     };
     info!(
         "Confirmation from {name} for {} ({} total)",
@@ -107,18 +104,16 @@ pub(crate) async fn handle_redaction(state: BotState, event: Event, redaction: R
     let Some(redacted) = redaction.target else {
         return;
     };
-    let withdrawn = {
-        let mut persisted = state.persisted.lock().await;
-        let Some(posted) = persisted.posted.as_mut() else {
-            return;
-        };
-        if !remove_confirmation_reaction(posted, redacted.as_str()) {
-            save_persisted_state(&state.reminder_state_path, &persisted).await;
-            return;
-        }
-        let date = posted.date;
-        save_persisted_state(&state.reminder_state_path, &persisted).await;
-        date
+    let withdrawn = state
+        .persisted
+        .change(|persisted| {
+            let posted = persisted.posted.as_mut()?;
+            remove_confirmation_reaction(posted, redacted.as_str()).then_some(posted.date)
+        })
+        .await
+        .unwrap_or_else(NotSaved::logged);
+    let Some(withdrawn) = withdrawn else {
+        return;
     };
     info!(
         "{} withdrew their confirmation for {withdrawn}",
@@ -133,7 +128,7 @@ pub(crate) async fn handle_redaction(state: BotState, event: Event, redaction: R
 /// latest state when the edit goes out, one after the other, and not at all when the text is
 /// what they show already.
 pub(crate) async fn edit_reminder_messages(state: &BotState) {
-    let Some(date) = state.persisted.lock().await.posted.as_ref().map(|p| p.date) else {
+    let Some(date) = state.persisted.read(|p| p.posted.as_ref().map(|p| p.date)) else {
         return;
     };
     for id in [Kind::Reminder.id(date), Kind::Followup.id(date)] {
@@ -173,15 +168,13 @@ impl Kind {
 /// The reminder and its follow-up as live messages, from the reminder state (where they are:
 /// `posted.event_ids`, `posted.followup_event_ids`).
 pub(crate) struct Reminders {
-    pub(crate) persisted: Arc<Mutex<PersistedState>>,
+    pub(crate) persisted: JsonFile<PersistedState>,
     pub(crate) waste_colors: HashMap<String, String>,
-    pub(crate) path: PathBuf,
 }
 
 impl live::Source for Reminders {
     async fn shown(&self) -> Vec<live::Shown> {
-        let persisted = self.persisted.lock().await;
-        let Some(posted) = persisted.posted.as_ref() else {
+        let Some(posted) = self.persisted.read(|p| p.posted.clone()) else {
             return Vec::new();
         };
         let mut shown = Vec::new();
@@ -209,7 +202,7 @@ impl live::Source for Reminders {
 
     async fn render(&self, id: &str, room: &RoomId, purpose: live::Purpose) -> Option<live::View> {
         let (kind, date) = Kind::parse(id)?;
-        let posted = self.persisted.lock().await.posted.clone()?;
+        let posted = self.persisted.read(|p| p.posted.clone())?;
         if posted.date != date {
             // an older reminder: the current one replaced it
             return None;
@@ -254,16 +247,19 @@ impl live::Source for Reminders {
         let Some((kind, date)) = Kind::parse(id) else {
             return;
         };
-        let mut persisted = self.persisted.lock().await;
-        let Some(posted) = persisted.posted.as_mut().filter(|p| p.date == date) else {
-            return;
-        };
-        let events = match kind {
-            Kind::Reminder => &mut posted.event_ids,
-            Kind::Followup => &mut posted.followup_event_ids,
-        };
-        events.insert(room.to_string(), event.to_string());
-        save_persisted_state(&self.path, &persisted).await;
+        self.persisted
+            .change(|persisted| {
+                let Some(posted) = persisted.posted.as_mut().filter(|p| p.date == date) else {
+                    return;
+                };
+                let events = match kind {
+                    Kind::Reminder => &mut posted.event_ids,
+                    Kind::Followup => &mut posted.followup_event_ids,
+                };
+                events.insert(room.to_string(), event.to_string());
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged);
     }
 }
 
@@ -321,7 +317,7 @@ pub(crate) async fn send_followup(
     state: &BotState,
     now: DateTime<chrono::Utc>,
 ) -> mxbot_common::schedule::Outcome {
-    let Some(posted) = state.persisted.lock().await.posted.clone() else {
+    let Some(posted) = state.persisted.read(|p| p.posted.clone()) else {
         return mxbot_common::schedule::Outcome::Skipped;
     };
     let (plain, html) = followup_text(&posted, now.with_timezone(&reminder_tz()));
@@ -342,13 +338,19 @@ pub(crate) async fn send_followup(
         match send::post(&room, &message, &key).await {
             Ok(followup_id) => {
                 info!("Follow-up sent to {} for {}", room.room_id(), posted.date);
-                let mut persisted = state.persisted.lock().await;
-                if let Some(current) = persisted.posted.as_mut().filter(|p| p.date == posted.date) {
-                    current
-                        .followup_event_ids
-                        .insert(room.room_id().to_string(), followup_id.to_string());
-                    save_persisted_state(&state.reminder_state_path, &persisted).await;
-                }
+                state
+                    .persisted
+                    .change(|persisted| {
+                        if let Some(current) =
+                            persisted.posted.as_mut().filter(|p| p.date == posted.date)
+                        {
+                            current
+                                .followup_event_ids
+                                .insert(room.room_id().to_string(), followup_id.to_string());
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(NotSaved::logged);
             }
             Err(e) => error!("Failed to send follow-up to {}: {e}", room.room_id()),
         }

@@ -187,7 +187,7 @@ impl Rounds for Scheduler {
 /// The reminder's slot on its day: the next day's pickups, kept as pending before any send.
 async fn decide_reminder(state: &BotState, slot: Slot, now: DateTime<chrono::Utc>) -> Outcome {
     let target_date = slot.local.date() + chrono::Duration::days(1);
-    if let Some(pending) = &state.persisted.lock().await.pending_reminder {
+    if let Some(pending) = &state.persisted.read(|p| p.pending_reminder.clone()) {
         // an older one still on its way (it expires at the latest when its day begins)
         info!(
             "Reminder for {target_date} waits for the one for {}",
@@ -198,29 +198,32 @@ async fn decide_reminder(state: &BotState, slot: Slot, now: DateTime<chrono::Utc
     let pickups = fetch_all_pickups(state).await;
     let day_pickups = pickups_for_date(&pickups, target_date);
 
-    let mut persisted = state.persisted.lock().await;
-    persisted.last_checked_date = Some(target_date);
-    let outcome = if day_pickups.is_empty() {
-        // A schedule that is behind must not keep a later pickup from its reminder: looked at
-        // again until the day ends.
-        info!("No pickups on {target_date}, skipping reminder.");
-        Outcome::NothingYet(ROUND)
-    } else {
-        info!(
-            "Reminder due for {target_date}: {} pickup(s)",
-            day_pickups.len()
-        );
-        persisted.pending_reminder = Some(Pending::new(
-            Reminder {
-                date: target_date,
-                pickups: day_pickups,
-            },
-            now,
-        ));
-        Outcome::Done
-    };
-    save_persisted_state(&state.reminder_state_path, &persisted).await;
-    outcome
+    state
+        .persisted
+        .change(|persisted| {
+            persisted.last_checked_date = Some(target_date);
+            if day_pickups.is_empty() {
+                // A schedule that is behind must not keep a later pickup from its reminder:
+                // looked at again until the day ends.
+                info!("No pickups on {target_date}, skipping reminder.");
+                Outcome::NothingYet(ROUND)
+            } else {
+                info!(
+                    "Reminder due for {target_date}: {} pickup(s)",
+                    day_pickups.len()
+                );
+                persisted.pending_reminder = Some(Pending::new(
+                    Reminder {
+                        date: target_date,
+                        pickups: day_pickups,
+                    },
+                    now,
+                ));
+                Outcome::Done
+            }
+        })
+        .await
+        .unwrap_or_else(NotSaved::logged)
 }
 
 /// The reminder's ledger: a slot (the evening before a collection day) is handled when that
@@ -230,10 +233,11 @@ struct Sent<'a>(&'a BotState);
 impl Ledger for Sent<'_> {
     async fn is_done(&self, _entry: &str, slot: &Slot) -> anyhow::Result<bool> {
         let target = Some(slot.local.date() + chrono::Duration::days(1));
-        let persisted = self.0.persisted.lock().await;
-        Ok(persisted.last_sent_date == target
-            || persisted.last_expired_date == target
-            || persisted.pending_reminder.as_ref().map(|p| p.date) == target)
+        Ok(self.0.persisted.read(|persisted| {
+            persisted.last_sent_date == target
+                || persisted.last_expired_date == target
+                || persisted.pending_reminder.as_ref().map(|p| p.date) == target
+        }))
     }
 
     async fn mark_done(&self, _entry: &str, _slot: &Slot) -> anyhow::Result<()> {
@@ -249,7 +253,7 @@ impl Deliver for Delivering<'_> {
     type Item = Reminder;
 
     async fn pending(&self) -> Option<PendingReminder> {
-        self.0.persisted.lock().await.pending_reminder.clone()
+        self.0.persisted.read(|p| p.pending_reminder.clone())
     }
 
     fn rooms(&self) -> Vec<OwnedRoomId> {
@@ -290,30 +294,38 @@ impl Deliver for Delivering<'_> {
             pending.date
         );
         // Recorded right away so an immediate ✅ is already matched.
-        record_posted_at(
-            &mut *self.0.persisted.lock().await,
-            &pending.pickups,
-            pending.date,
-            vec![(room_id.to_string(), event_id.to_string())],
-            now,
-        );
+        self.0
+            .persisted
+            .change(|persisted| {
+                record_posted_at(
+                    persisted,
+                    &pending.pickups,
+                    pending.date,
+                    vec![(room_id.to_string(), event_id.to_string())],
+                    now,
+                )
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged);
         Ok(())
     }
 
     async fn settle(&self, pending: PendingReminder, settled: Settled) {
-        let mut persisted = self.0.persisted.lock().await;
-        match settled {
-            Settled::Waiting => persisted.pending_reminder = Some(pending),
-            Settled::Delivered => {
-                persisted.last_sent_date = Some(pending.date);
-                persisted.pending_reminder = None;
-            }
-            Settled::Expired => {
-                persisted.pending_reminder = None;
-                persisted.last_expired_date = Some(pending.date);
-            }
-        }
-        save_persisted_state(&self.0.reminder_state_path, &persisted).await;
+        self.0
+            .persisted
+            .change(|persisted| match settled {
+                Settled::Waiting => persisted.pending_reminder = Some(pending),
+                Settled::Delivered => {
+                    persisted.last_sent_date = Some(pending.date);
+                    persisted.pending_reminder = None;
+                }
+                Settled::Expired => {
+                    persisted.pending_reminder = None;
+                    persisted.last_expired_date = Some(pending.date);
+                }
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged);
     }
 
     fn describe(&self, pending: &PendingReminder) -> String {
@@ -333,13 +345,14 @@ impl Book for FollowUp<'_> {
         let Some(after) = self.0.followup_after() else {
             return Vec::new();
         };
-        let persisted = self.0.persisted.lock().await;
-        persisted
-            .posted
-            .as_ref()
-            .and_then(|posted| Some((posted.date, followup_due_at(posted, after)?)))
-            .into_iter()
-            .collect()
+        self.0.persisted.read(|persisted| {
+            persisted
+                .posted
+                .as_ref()
+                .and_then(|posted| Some((posted.date, followup_due_at(posted, after)?)))
+                .into_iter()
+                .collect()
+        })
     }
 
     fn at(&self, entry: &Self::Entry) -> Option<DateTime<chrono::Utc>> {
@@ -353,17 +366,21 @@ impl Book for FollowUp<'_> {
     }
 
     async fn take(&self, entry: &Self::Entry, now: DateTime<chrono::Utc>) -> anyhow::Result<()> {
-        let mut persisted = self.0.persisted.lock().await;
-        let posted = persisted
-            .posted
-            .as_mut()
-            .filter(|p| p.date == entry.0 && !p.followup_sent && p.confirmations.is_empty())
-            .ok_or_else(|| anyhow!("the follow-up is no longer due"))?;
-        // Marked before sending: one follow-up at most, even if a send fails.
-        posted.followup_sent = true;
-        posted.followup_at = Some(now);
-        save_persisted_state(&self.0.reminder_state_path, &persisted).await;
-        Ok(())
+        self.0
+            .persisted
+            .change(|persisted| {
+                let posted = persisted
+                    .posted
+                    .as_mut()
+                    .filter(|p| p.date == entry.0 && !p.followup_sent && p.confirmations.is_empty())
+                    .ok_or_else(|| anyhow!("the follow-up is no longer due"))?;
+                // Marked before sending: one follow-up at most, even if a send fails.
+                posted.followup_sent = true;
+                posted.followup_at = Some(now);
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged)
     }
 }
 
@@ -432,10 +449,9 @@ pub(crate) async fn send_test_reminder(state: &BotState) {
     }
     // Tracked like a real reminder so ✅ on the test message can be tried
     // out; the next real reminder replaces it.
-    record_posted(
-        &mut *state.persisted.lock().await,
-        &day_pickups,
-        next_date,
-        delivered,
-    );
+    state
+        .persisted
+        .change(|persisted| record_posted(persisted, &day_pickups, next_date, delivered))
+        .await
+        .unwrap_or_else(NotSaved::logged);
 }
