@@ -84,9 +84,8 @@ fn reminder_now_utc() -> DateTime<chrono::Utc> {
     reminder_now().to_utc()
 }
 
-/// Matrix handlers run independently from the sync loop. Release builds abort
-/// on a panic (Cargo.toml): the bot ends and Docker restarts it. Where panics
-/// unwind (tests, debug builds), one is logged here instead of disappearing.
+/// Matrix handlers run independently from the sync loop. A panic ends only the
+/// handler's task; it is logged here instead of disappearing.
 fn spawn_logged<F>(name: &'static str, future: F)
 where
     F: Future<Output = ()> + Send + 'static,
